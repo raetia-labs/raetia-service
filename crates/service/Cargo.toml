@@ -1,0 +1,34 @@
+[package]
+name = "raetia-service"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "raetia-service"
+path = "src/main.rs"
+
+[dependencies]
+raetia-common = { path = "../common" }
+
+tokio = { workspace = true }
+axum = { workspace = true }
+tower = { workspace = true }
+tower-http = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+uuid = { workspace = true }
+chrono = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+sqlx = { workspace = true }
+vaultrs = { workspace = true }
+config = { workspace = true }
+dotenvy = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
