@@ -12,7 +12,7 @@ license = "Apache-2.0"
 authors = ["Raetia Labs contributors <open@raetia.swiss>"]
 repository = "https://github.com/raetia-labs/raetia-service"
 homepage = "https://raetia.swiss"
-rust-version = "1.80"
+rust-version = "1.85"
 
 [workspace.dependencies]
 tokio = { version = "1", features = ["full"] }
