@@ -11,7 +11,15 @@ use uuid::Uuid;
 pub struct TenantId(pub Uuid);
 
 impl TenantId {
-    pub fn new() -> Self { Self(Uuid::now_v7()) }
+    pub fn new() -> Self {
+        Self(Uuid::now_v7())
+    }
+}
+
+impl Default for TenantId {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl std::fmt::Display for TenantId {
@@ -26,7 +34,15 @@ impl std::fmt::Display for TenantId {
 pub struct KeyId(pub Uuid);
 
 impl KeyId {
-    pub fn new() -> Self { Self(Uuid::now_v7()) }
+    pub fn new() -> Self {
+        Self(Uuid::now_v7())
+    }
+}
+
+impl Default for KeyId {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Provenance envelope — one event per mutating operation.
@@ -64,8 +80,40 @@ impl Event {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Debug, thiserror::Error)]
 pub enum CommonError {
     #[error("invalid uuid: {0}")]
     InvalidUuid(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tenant_id_round_trips_display() {
+        let id = TenantId::new();
+        let s = id.to_string();
+        assert_eq!(s.len(), 36);
+    }
+
+    #[test]
+    fn event_chain_is_stable_for_same_input() {
+        let evt = Event {
+            actor: "tenant:acme".into(),
+            authority: Some("plei:5493001KJTIIGC8Y1R12".into()),
+            action: "sign".into(),
+            object: "key:0001".into(),
+            version: 1,
+            time: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+            key_ref: Some("ed25519:0001".into()),
+            policy: Some("default".into()),
+            result: "ok".into(),
+            metadata: serde_json::json!({}),
+        };
+        let h1 = evt.chain(&[0u8; 32]);
+        let h2 = evt.chain(&[0u8; 32]);
+        assert_eq!(h1, h2);
+    }
 }

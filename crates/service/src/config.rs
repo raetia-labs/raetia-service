@@ -2,6 +2,7 @@
 
 use serde::Deserialize;
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
     #[serde(default = "default_bind")]
@@ -20,10 +21,18 @@ pub struct Config {
     pub opencorporates_api_key: Option<String>,
 }
 
-fn default_bind() -> String { "0.0.0.0:8080".into() }
-fn default_db_max() -> u32 { 10 }
-fn default_openbao_url() -> String { "http://openbao:8200".into() }
-fn default_sidecar_url() -> String { "http://keri-sidecar:50051".into() }
+fn default_bind() -> String {
+    "0.0.0.0:8080".into()
+}
+fn default_db_max() -> u32 {
+    10
+}
+fn default_openbao_url() -> String {
+    "http://openbao:8200".into()
+}
+fn default_sidecar_url() -> String {
+    "http://keri-sidecar:50051".into()
+}
 
 impl Config {
     pub fn from_env() -> anyhow::Result<Self> {

@@ -1,8 +1,13 @@
 //! Unified service error type with axum IntoResponse impl.
 
-use axum::{http::StatusCode, response::{IntoResponse, Response}, Json};
+use axum::{
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    Json,
+};
 use serde_json::json;
 
+#[allow(dead_code)]
 #[derive(Debug, thiserror::Error)]
 pub enum ApiError {
     #[error("not found")]
@@ -24,11 +29,11 @@ impl IntoResponse for ApiError {
             ApiError::Unauthorised => (StatusCode::UNAUTHORIZED, "unauthorised".into()),
             ApiError::BadRequest(m) => (StatusCode::BAD_REQUEST, m.clone()),
             ApiError::Database(e) => {
-                tracing::error!(error=?e, "database error");
+                tracing::error!(error = ?e, "database error");
                 (StatusCode::INTERNAL_SERVER_ERROR, "database error".into())
             }
             ApiError::Other(e) => {
-                tracing::error!(error=?e, "internal error");
+                tracing::error!(error = ?e, "internal error");
                 (StatusCode::INTERNAL_SERVER_ERROR, "internal error".into())
             }
         };

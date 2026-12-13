@@ -16,10 +16,12 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use tower_http::trace::TraceLayer;
 use tracing::info;
+use tracing_subscriber::EnvFilter;
 
 #[derive(Clone)]
 pub struct AppState {
     pub db: sqlx::PgPool,
+    #[allow(dead_code)]
     pub config: Arc<config::Config>,
     // pub openbao: Arc<vaultrs::client::VaultClient>,  // enabled in week 1
 }
@@ -30,17 +32,19 @@ async fn main() -> anyhow::Result<()> {
     let _ = dotenvy::dotenv();
 
     // Structured logging — JSON in prod, pretty in dev
-    let fmt_layer = if std::env::var("LOG_FORMAT").as_deref() == Ok("json") {
-        tracing_subscriber::fmt::layer().json().boxed()
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("raetia_service=debug,tower_http=info,sqlx=warn"));
+
+    if std::env::var("LOG_FORMAT").as_deref() == Ok("json") {
+        tracing_subscriber::fmt()
+            .json()
+            .with_env_filter(filter)
+            .init();
     } else {
-        tracing_subscriber::fmt::layer().pretty().boxed()
-    };
-    use tracing_subscriber::prelude::*;
-    tracing_subscriber::registry()
-        .with(tracing_subscriber::EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| "raetia_service=debug,tower_http=info,sqlx=warn".into()))
-        .with(fmt_layer)
-        .init();
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .init();
+    }
 
     let cfg = Arc::new(config::Config::from_env()?);
     info!(bind = %cfg.bind_address, "starting Raetia service");
@@ -57,7 +61,10 @@ async fn main() -> anyhow::Result<()> {
     sqlx::migrate!("./migrations").run(&db).await?;
     info!("migrations applied");
 
-    let state = AppState { db, config: cfg.clone() };
+    let state = AppState {
+        db,
+        config: cfg.clone(),
+    };
 
     let app = Router::new()
         .merge(routes::router(state.clone()))
