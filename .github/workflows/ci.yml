@@ -51,3 +51,23 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
           provenance: false
+
+  deploy:
+    needs: image
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: ssh into VPS, pull service image, restart service
+        uses: appleboy/ssh-action@v1
+        with:
+          host:     ${{ secrets.DEPLOY_SSH_HOST }}
+          username: ${{ secrets.DEPLOY_SSH_USER }}
+          key:      ${{ secrets.DEPLOY_SSH_KEY }}
+          port:     22
+          script_stop: true
+          script: |
+            set -euo pipefail
+            cd /opt/raetia-deploy
+            docker compose -f compose/docker-compose.yml --env-file .env pull service
+            docker compose -f compose/docker-compose.yml --env-file .env up -d service
+            docker compose -f compose/docker-compose.yml --env-file .env ps service
