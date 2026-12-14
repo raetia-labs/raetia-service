@@ -51,11 +51,14 @@ impl OpenBao {
         match mount::enable(&self.client, TRANSIT_MOUNT, "transit", None).await {
             Ok(_) => Ok(()),
             Err(e) => {
-                let msg = e.to_string();
-                if msg.contains("already in use") || msg.contains("existing mount") {
+                // The "path is already in use" detail is only in Debug;
+                // Display collapses to "status code 400".
+                let debug = format!("{e:?}");
+                let display = e.to_string();
+                if debug.contains("already in use") || debug.contains("existing mount") {
                     Ok(())
                 } else {
-                    Err(OpenBaoError::Api(msg))
+                    Err(OpenBaoError::Api(format!("{display}; {debug}")))
                 }
             }
         }
