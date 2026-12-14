@@ -54,17 +54,17 @@ impl OpenBao {
                 // "path is already in use" (dev mode / previous run) and
                 // "permission denied" (hardened token that operator provisioned
                 // transit with instead) are both benign for the service.
-                let debug = format!("{e:?}");
-                let display = e.to_string();
-                let benign = debug.contains("already in use")
-                    || debug.contains("existing mount")
-                    || debug.contains("permission denied")
-                    || debug.contains("status code 403");
+                let dbg = format!("{e:?}");
+                let msg = e.to_string();
+                let benign = dbg.contains("already in use")
+                    || dbg.contains("existing mount")
+                    || dbg.contains("permission denied")
+                    || dbg.contains("status code 403");
                 if benign {
-                    tracing::info!("transit mount skipped: {display}");
+                    tracing::info!(reason = %msg, "transit mount skipped");
                     Ok(())
                 } else {
-                    Err(OpenBaoError::Api(format!("{display}; {debug}")))
+                    Err(OpenBaoError::Api(format!("{msg}; {dbg}")))
                 }
             }
         }
