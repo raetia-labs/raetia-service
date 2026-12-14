@@ -32,6 +32,7 @@ vaultrs = "0.7"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 urlencoding = "2"
 subtle = "2"
+base64 = "0.22"
 config = "0.14"
 dotenvy = "0.15"
 sha2 = "0.10"

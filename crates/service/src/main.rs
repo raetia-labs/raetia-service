@@ -6,15 +6,17 @@
 //!   - Postgres connection via sqlx
 //!   - GLEIF public LEI lookup (identity binding, Phase A)
 //!   - OpenCorporates P-LEI binding (identity binding, Phase A)
-//!   - OpenBao client via vaultrs (Phase A next)
+//!   - OpenBao transit engine for Ed25519 custody (Phase A)
 //!   - KERI sidecar via gRPC/tonic (Phase A+/B)
 
 mod auth;
 mod config;
 mod error;
 mod identity;
+mod openbao;
 mod routes;
 
+use anyhow::Context;
 use axum::{middleware, Router};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -27,6 +29,7 @@ use tracing_subscriber::EnvFilter;
 
 use crate::identity::gleif::GleifClient;
 use crate::identity::opencorporates::OpenCorporatesClient;
+use crate::openbao::OpenBao;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -34,7 +37,7 @@ pub struct AppState {
     pub config: Arc<config::Config>,
     pub gleif: Arc<GleifClient>,
     pub opencorporates: Arc<OpenCorporatesClient>,
-    // pub openbao: Arc<vaultrs::client::VaultClient>,  // next slice
+    pub openbao: Arc<OpenBao>,
 }
 
 #[tokio::main]
@@ -82,11 +85,24 @@ async fn main() -> anyhow::Result<()> {
         Arc::new(OpenCorporatesClient::new(cfg.opencorporates_api_key.clone())?);
     info!("identity clients ready");
 
+    // OpenBao client + transit engine mount.
+    let bao_token = cfg
+        .openbao_token
+        .clone()
+        .context("OPENBAO_TOKEN is required")?;
+    let openbao = OpenBao::new(&cfg.openbao_url, &bao_token)?;
+    openbao
+        .ensure_transit_mounted()
+        .await
+        .context("could not mount OpenBao transit engine")?;
+    info!("openbao transit engine ready");
+
     let state = AppState {
         db,
         config: cfg.clone(),
         gleif,
         opencorporates,
+        openbao,
     };
 
     let app = Router::new()
