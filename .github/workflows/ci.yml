@@ -64,7 +64,6 @@ jobs:
           username: ${{ secrets.DEPLOY_SSH_USER }}
           key:      ${{ secrets.DEPLOY_SSH_KEY }}
           port:     22
-          script_stop: true
           script: |
             set -euo pipefail
             cd /opt/raetia-deploy

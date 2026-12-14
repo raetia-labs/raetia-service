@@ -4,11 +4,14 @@
 //!   - axum HTTP server
 //!   - structured logging via tracing-subscriber
 //!   - Postgres connection via sqlx
-//!   - OpenBao client via vaultrs (added week 1)
-//!   - KERI sidecar via gRPC/tonic (added week 5)
+//!   - GLEIF public LEI lookup (identity binding, Phase A)
+//!   - OpenCorporates P-LEI binding (identity binding, Phase A)
+//!   - OpenBao client via vaultrs (Phase A next)
+//!   - KERI sidecar via gRPC/tonic (Phase A+/B)
 
 mod config;
 mod error;
+mod identity;
 mod routes;
 
 use axum::Router;
@@ -18,12 +21,17 @@ use tower_http::trace::TraceLayer;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
+use crate::identity::gleif::GleifClient;
+use crate::identity::opencorporates::OpenCorporatesClient;
+
 #[derive(Clone)]
 pub struct AppState {
     pub db: sqlx::PgPool,
     #[allow(dead_code)]
     pub config: Arc<config::Config>,
-    // pub openbao: Arc<vaultrs::client::VaultClient>,  // enabled in week 1
+    pub gleif: Arc<GleifClient>,
+    pub opencorporates: Arc<OpenCorporatesClient>,
+    // pub openbao: Arc<vaultrs::client::VaultClient>,  // next slice
 }
 
 #[tokio::main]
@@ -41,9 +49,7 @@ async fn main() -> anyhow::Result<()> {
             .with_env_filter(filter)
             .init();
     } else {
-        tracing_subscriber::fmt()
-            .with_env_filter(filter)
-            .init();
+        tracing_subscriber::fmt().with_env_filter(filter).init();
     }
 
     let cfg = Arc::new(config::Config::from_env()?);
@@ -61,9 +67,17 @@ async fn main() -> anyhow::Result<()> {
     sqlx::migrate!("./migrations").run(&db).await?;
     info!("migrations applied");
 
+    // Identity clients (shared, connection-pooled).
+    let gleif = Arc::new(GleifClient::new()?);
+    let opencorporates =
+        Arc::new(OpenCorporatesClient::new(cfg.opencorporates_api_key.clone())?);
+    info!("identity clients ready");
+
     let state = AppState {
         db,
         config: cfg.clone(),
+        gleif,
+        opencorporates,
     };
 
     let app = Router::new()

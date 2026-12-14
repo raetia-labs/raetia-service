@@ -1,0 +1,250 @@
+//! Tenant endpoints.
+//!
+//! A tenant is the app-provider's customer inside Raetia. Creation binds
+//! the tenant to a verified legal entity, via one or both authorities:
+//!
+//!   - **GLEIF LEI** (regulated-sector tenants) — live lookup against
+//!     api.gleif.org, must be status ISSUED.
+//!   - **OpenCorporates P-LEI** (everyone else) — live lookup against
+//!     api.opencorporates.com, must be currently active.
+//!
+//! At least one authority is required; both can be supplied for the strongest
+//! identity binding.
+
+use axum::{extract::State, http::StatusCode, Json};
+use serde::{Deserialize, Serialize};
+use sqlx::types::Json as SqlxJson;
+use uuid::Uuid;
+
+use crate::identity::gleif::{GleifError, GleifRecord};
+use crate::identity::opencorporates::{CompanyRef, OcError, OcRecord};
+use crate::AppState;
+
+#[derive(Debug, Deserialize)]
+pub struct CreateTenantRequest {
+    /// GLEIF LEI (20-char alphanumeric). Optional.
+    pub lei: Option<String>,
+    /// OpenCorporates company reference. Optional.
+    pub company_ref: Option<CompanyRef>,
+    /// Display name override; defaults to the authoritative legal name.
+    pub display: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CreateTenantResponse {
+    pub tenant_id: Uuid,
+    pub display: String,
+    pub lei: Option<String>,
+    pub p_lei: Option<String>,
+    pub gleif: Option<GleifRecord>,
+    pub opencorporates: Option<OcRecord>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum TenantError {
+    #[error("at least one of `lei` or `company_ref` is required")]
+    NoAuthority,
+    #[error("invalid LEI format: must be 20 alphanumeric characters")]
+    InvalidLei,
+    #[error("GLEIF and OpenCorporates disagree on legal name: '{gleif}' vs '{oc}'")]
+    AuthorityDisagreement { gleif: String, oc: String },
+    #[error("GLEIF verification failed: {0}")]
+    Gleif(#[from] GleifError),
+    #[error("OpenCorporates verification failed: {0}")]
+    Oc(#[from] OcError),
+    #[error("database error")]
+    Db(#[from] sqlx::Error),
+    #[error("tenant for this authority already exists")]
+    AlreadyExists,
+}
+
+impl axum::response::IntoResponse for TenantError {
+    fn into_response(self) -> axum::response::Response {
+        let (status, msg) = match &self {
+            TenantError::NoAuthority
+            | TenantError::InvalidLei
+            | TenantError::AuthorityDisagreement { .. } => (StatusCode::BAD_REQUEST, self.to_string()),
+
+            TenantError::Gleif(GleifError::NotFound(_))
+            | TenantError::Gleif(GleifError::NotIssued(_)) => (StatusCode::BAD_REQUEST, self.to_string()),
+            TenantError::Gleif(_) => (StatusCode::BAD_GATEWAY, self.to_string()),
+
+            TenantError::Oc(OcError::NotFound { .. })
+            | TenantError::Oc(OcError::NotActive(_))
+            | TenantError::Oc(OcError::InvalidRef(_)) => (StatusCode::BAD_REQUEST, self.to_string()),
+            TenantError::Oc(_) => (StatusCode::BAD_GATEWAY, self.to_string()),
+
+            TenantError::AlreadyExists => (StatusCode::CONFLICT, self.to_string()),
+            TenantError::Db(e) => {
+                tracing::error!(error = ?e, "tenant db error");
+                (StatusCode::INTERNAL_SERVER_ERROR, "database error".into())
+            }
+        };
+        (status, Json(serde_json::json!({ "error": msg }))).into_response()
+    }
+}
+
+fn validate_lei(lei: &str) -> Result<(), TenantError> {
+    if lei.len() == 20 && lei.chars().all(|c| c.is_ascii_alphanumeric()) {
+        Ok(())
+    } else {
+        Err(TenantError::InvalidLei)
+    }
+}
+
+/// Normalise names before comparing GLEIF ↔ OpenCorporates legal names.
+/// Strips whitespace, punctuation, common suffixes; uppercases.
+fn normalise_name(s: &str) -> String {
+    let mut n = s.to_uppercase();
+    for suffix in [
+        " AG", " SA", " S.A.", " LTD", " LTD.", " LIMITED", " GMBH", " PLC", " INC", " INC.",
+        " CORP", " CORP.", " LLC", " N.V.", " NV", " SRL", " SARL", " OY", " AB",
+    ] {
+        if n.ends_with(suffix) {
+            n.truncate(n.len() - suffix.len());
+        }
+    }
+    n.chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect::<String>()
+}
+
+pub async fn create(
+    State(state): State<AppState>,
+    Json(req): Json<CreateTenantRequest>,
+) -> Result<(StatusCode, Json<CreateTenantResponse>), TenantError> {
+    if req.lei.is_none() && req.company_ref.is_none() {
+        return Err(TenantError::NoAuthority);
+    }
+
+    // --- GLEIF path (optional) ---
+    let gleif_record: Option<GleifRecord> = if let Some(lei_in) = &req.lei {
+        let lei = lei_in.trim().to_uppercase();
+        validate_lei(&lei)?;
+
+        let existing: Option<(Uuid,)> =
+            sqlx::query_as("SELECT tenant_id FROM tenants WHERE v_lei = $1 LIMIT 1")
+                .bind(&lei)
+                .fetch_optional(&state.db)
+                .await?;
+        if existing.is_some() {
+            return Err(TenantError::AlreadyExists);
+        }
+
+        Some(state.gleif.lookup(&lei).await?)
+    } else {
+        None
+    };
+
+    // --- OpenCorporates path (optional) ---
+    let oc_record: Option<OcRecord> = if let Some(cref) = &req.company_ref {
+        let record = state.opencorporates.lookup(cref).await?;
+
+        let existing: Option<(Uuid,)> =
+            sqlx::query_as("SELECT tenant_id FROM tenants WHERE p_lei = $1 LIMIT 1")
+                .bind(&record.p_lei)
+                .fetch_optional(&state.db)
+                .await?;
+        if existing.is_some() {
+            return Err(TenantError::AlreadyExists);
+        }
+
+        Some(record)
+    } else {
+        None
+    };
+
+    // --- If both authorities supplied, sanity-check the name match ---
+    if let (Some(g), Some(o)) = (&gleif_record, &oc_record) {
+        let gn = normalise_name(&g.legal_name);
+        let on = normalise_name(&o.name);
+        if !gn.is_empty() && !on.is_empty() && gn != on {
+            return Err(TenantError::AuthorityDisagreement {
+                gleif: g.legal_name.clone(),
+                oc: o.name.clone(),
+            });
+        }
+    }
+
+    // --- Insert ---
+    let tenant_id = Uuid::now_v7();
+    let display = req
+        .display
+        .clone()
+        .or_else(|| gleif_record.as_ref().map(|g| g.legal_name.clone()))
+        .or_else(|| oc_record.as_ref().map(|o| o.name.clone()))
+        .unwrap_or_else(|| "(unnamed)".into());
+
+    let lei_opt = gleif_record.as_ref().map(|g| g.lei.clone());
+    let plei_opt = oc_record.as_ref().map(|o| o.p_lei.clone());
+
+    sqlx::query(
+        "INSERT INTO tenants (tenant_id, p_lei, v_lei, display, metadata)
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(tenant_id)
+    .bind(plei_opt.as_deref())
+    .bind(lei_opt.as_deref())
+    .bind(&display)
+    .bind(SqlxJson(serde_json::json!({
+        "gleif": &gleif_record,
+        "opencorporates": &oc_record,
+        "bound_at": chrono::Utc::now(),
+    })))
+    .execute(&state.db)
+    .await?;
+
+    tracing::info!(%tenant_id, lei = ?lei_opt, p_lei = ?plei_opt, "tenant created");
+
+    Ok((
+        StatusCode::CREATED,
+        Json(CreateTenantResponse {
+            tenant_id,
+            display,
+            lei: lei_opt,
+            p_lei: plei_opt,
+            gleif: gleif_record,
+            opencorporates: oc_record,
+        }),
+    ))
+}
+
+#[derive(Debug, Serialize)]
+pub struct TenantSummary {
+    pub tenant_id: Uuid,
+    pub display: String,
+    pub lei: Option<String>,
+    pub p_lei: Option<String>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+pub async fn list(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<TenantSummary>>, TenantError> {
+    let rows: Vec<(
+        Uuid,
+        Option<String>,
+        Option<String>,
+        String,
+        chrono::DateTime<chrono::Utc>,
+    )> = sqlx::query_as(
+        "SELECT tenant_id, p_lei, v_lei, display, created_at
+         FROM tenants
+         ORDER BY created_at DESC
+         LIMIT 100",
+    )
+    .fetch_all(&state.db)
+    .await?;
+
+    Ok(Json(
+        rows.into_iter()
+            .map(|(tenant_id, p_lei, v_lei, display, created_at)| TenantSummary {
+                tenant_id,
+                display,
+                lei: v_lei,
+                p_lei,
+                created_at,
+            })
+            .collect(),
+    ))
+}
