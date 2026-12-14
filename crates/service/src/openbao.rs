@@ -51,11 +51,17 @@ impl OpenBao {
         match mount::enable(&self.client, TRANSIT_MOUNT, "transit", None).await {
             Ok(_) => Ok(()),
             Err(e) => {
-                // The "path is already in use" detail is only in Debug;
-                // Display collapses to "status code 400".
+                // "path is already in use" (dev mode / previous run) and
+                // "permission denied" (hardened token that operator provisioned
+                // transit with instead) are both benign for the service.
                 let debug = format!("{e:?}");
                 let display = e.to_string();
-                if debug.contains("already in use") || debug.contains("existing mount") {
+                let benign = debug.contains("already in use")
+                    || debug.contains("existing mount")
+                    || debug.contains("permission denied")
+                    || debug.contains("status code 403");
+                if benign {
+                    tracing::info!("transit mount skipped: {display}");
                     Ok(())
                 } else {
                     Err(OpenBaoError::Api(format!("{display}; {debug}")))
