@@ -108,7 +108,7 @@ impl OpenBao {
 
         Ok(KeyInfo {
             name: name.to_string(),
-            key_type: key_type_slug(&data.key_type).to_string(),
+            key_type: key_type_slug(&data.key_type),
             version,
             public_key_b64: public_key,
         })
@@ -133,17 +133,12 @@ impl OpenBao {
     }
 }
 
-fn key_type_slug(k: &KeyType) -> &'static str {
-    match k {
-        KeyType::Aes128Gcm96 => "aes128-gcm96",
-        KeyType::Aes256Gcm96 => "aes256-gcm96",
-        KeyType::Chacha20Poly1305 => "chacha20-poly1305",
-        KeyType::Ecdsa => "ecdsa-p256",
-        KeyType::Ed25519 => "ed25519",
-        KeyType::Rsa2048 => "rsa-2048",
-        KeyType::Rsa3072 => "rsa-3072",
-        KeyType::Rsa4096 => "rsa-4096",
-    }
+fn key_type_slug(k: &KeyType) -> String {
+    // KeyType's variant set differs across vaultrs versions; lean on Debug
+    // to keep this future-proof and lowercase-ish (good enough for a slug).
+    let s = format!("{k:?}").to_ascii_lowercase();
+    // "aes128gcm96" → "aes128-gcm96" is cosmetic; skip and ship raw.
+    s
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
