@@ -1,45 +1,42 @@
 //! Service configuration — read from environment variables.
+//!
+//! Required:
+//!   DATABASE_URL
+//! Optional (with sensible defaults):
+//!   BIND, DB_MAX_CONNECTIONS, OPENBAO_ADDR, OPENBAO_TOKEN,
+//!   KERI_SIDECAR_URL, OPENCORPORATES_API_KEY
 
-use serde::Deserialize;
+use anyhow::Context;
 
 #[allow(dead_code)]
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct Config {
-    #[serde(default = "default_bind")]
     pub bind_address: String,
     pub database_url: String,
-    #[serde(default = "default_db_max")]
     pub db_max_connections: u32,
-    // OpenBao — wired in week 1
-    #[serde(default = "default_openbao_url")]
     pub openbao_url: String,
     pub openbao_token: Option<String>,
-    // KERI sidecar — wired in week 5
-    #[serde(default = "default_sidecar_url")]
     pub keri_sidecar_url: String,
-    // OpenCorporates — wired in week 4
     pub opencorporates_api_key: Option<String>,
 }
 
-fn default_bind() -> String {
-    "0.0.0.0:8080".into()
-}
-fn default_db_max() -> u32 {
-    10
-}
-fn default_openbao_url() -> String {
-    "http://openbao:8200".into()
-}
-fn default_sidecar_url() -> String {
-    "http://keri-sidecar:50051".into()
+fn var(key: &str) -> Option<String> {
+    std::env::var(key).ok().filter(|s| !s.is_empty())
 }
 
 impl Config {
     pub fn from_env() -> anyhow::Result<Self> {
-        let cfg: Self = ::config::Config::builder()
-            .add_source(::config::Environment::with_prefix("RAETIA").separator("__"))
-            .build()?
-            .try_deserialize()?;
-        Ok(cfg)
+        Ok(Self {
+            bind_address: var("BIND").unwrap_or_else(|| "0.0.0.0:8080".into()),
+            database_url: var("DATABASE_URL").context("DATABASE_URL is required")?,
+            db_max_connections: var("DB_MAX_CONNECTIONS")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(10),
+            openbao_url: var("OPENBAO_ADDR").unwrap_or_else(|| "http://openbao:8200".into()),
+            openbao_token: var("OPENBAO_TOKEN"),
+            keri_sidecar_url: var("KERI_SIDECAR_URL")
+                .unwrap_or_else(|| "http://keri-sidecar:50051".into()),
+            opencorporates_api_key: var("OPENCORPORATES_API_KEY"),
+        })
     }
 }
