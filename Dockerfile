@@ -4,24 +4,20 @@
 FROM rust:1-bookworm AS builder
 WORKDIR /src
 
-# Pre-cache deps: copy manifests, build a stub, then the real source.
-COPY Cargo.toml Cargo.lock* ./
-COPY crates/common/Cargo.toml   crates/common/Cargo.toml
-COPY crates/service/Cargo.toml  crates/service/Cargo.toml
-RUN mkdir -p crates/common/src crates/service/src && \
-    echo "fn main() {}" > crates/service/src/main.rs && \
-    echo "pub fn _stub() {}" > crates/common/src/lib.rs && \
-    cargo build --release -p raetia-service && \
-    rm -rf crates/common/src crates/service/src
-
+# Copy everything and build in one step.
+# We rely on BuildKit's remote cache (GHA cache in CI) for dep-reuse across runs,
+# not on a dockerfile-local dummy-main trick.
 COPY . .
-RUN cargo build --release -p raetia-service && \
-    strip target/release/raetia-service
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target \
+    cargo build --release -p raetia-service && \
+    cp target/release/raetia-service /tmp/raetia-service && \
+    strip /tmp/raetia-service
 
 # ---- runtime ----
 FROM gcr.io/distroless/cc-debian12:nonroot
 WORKDIR /app
-COPY --from=builder /src/target/release/raetia-service /app/raetia-service
+COPY --from=builder /tmp/raetia-service /app/raetia-service
 # migrations ship with the image so the service can run them at startup
 COPY --from=builder /src/crates/service/migrations /app/migrations
 
