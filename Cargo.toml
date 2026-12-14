@@ -31,6 +31,7 @@ sqlx = { version = "0.8", features = ["runtime-tokio-rustls", "postgres", "uuid"
 vaultrs = "0.7"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 urlencoding = "2"
+subtle = "2"
 config = "0.14"
 dotenvy = "0.15"
 sha2 = "0.10"

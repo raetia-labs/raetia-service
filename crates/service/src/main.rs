@@ -9,15 +9,19 @@
 //!   - OpenBao client via vaultrs (Phase A next)
 //!   - KERI sidecar via gRPC/tonic (Phase A+/B)
 
+mod auth;
 mod config;
 mod error;
 mod identity;
 mod routes;
 
-use axum::Router;
+use axum::{middleware, Router};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use tower_http::trace::TraceLayer;
+use std::time::Duration;
+use tower_http::{
+    limit::RequestBodyLimitLayer, timeout::TimeoutLayer, trace::TraceLayer,
+};
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
@@ -27,7 +31,6 @@ use crate::identity::opencorporates::OpenCorporatesClient;
 #[derive(Clone)]
 pub struct AppState {
     pub db: sqlx::PgPool,
-    #[allow(dead_code)]
     pub config: Arc<config::Config>,
     pub gleif: Arc<GleifClient>,
     pub opencorporates: Arc<OpenCorporatesClient>,
@@ -54,6 +57,12 @@ async fn main() -> anyhow::Result<()> {
 
     let cfg = Arc::new(config::Config::from_env()?);
     info!(bind = %cfg.bind_address, "starting Raetia service");
+
+    if cfg.write_key.is_none() {
+        tracing::warn!(
+            "RAETIA_WRITE_KEY is not set — write endpoints will refuse ALL requests"
+        );
+    }
 
     // Postgres pool
     let db = sqlx::postgres::PgPoolOptions::new()
@@ -82,6 +91,14 @@ async fn main() -> anyhow::Result<()> {
 
     let app = Router::new()
         .merge(routes::router(state.clone()))
+        // Auth: require X-Raetia-Key on all mutating methods.
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth::require_write_key,
+        ))
+        // Safety defaults: body size and per-request timeout.
+        .layer(RequestBodyLimitLayer::new(cfg.max_body_bytes))
+        .layer(TimeoutLayer::new(Duration::from_secs(cfg.request_timeout_secs)))
         .layer(TraceLayer::new_for_http());
 
     let addr: SocketAddr = cfg.bind_address.parse()?;

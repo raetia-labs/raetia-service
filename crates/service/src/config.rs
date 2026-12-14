@@ -2,6 +2,7 @@
 //!
 //! Required:
 //!   DATABASE_URL
+//!   RAETIA_WRITE_KEY           (shared secret for POST/PUT/PATCH/DELETE)
 //! Optional (with sensible defaults):
 //!   BIND, DB_MAX_CONNECTIONS, OPENBAO_ADDR, OPENBAO_TOKEN,
 //!   KERI_SIDECAR_URL, OPENCORPORATES_API_KEY
@@ -18,6 +19,9 @@ pub struct Config {
     pub openbao_token: Option<String>,
     pub keri_sidecar_url: String,
     pub opencorporates_api_key: Option<String>,
+    pub write_key: Option<String>,
+    pub max_body_bytes: usize,
+    pub request_timeout_secs: u64,
 }
 
 fn var(key: &str) -> Option<String> {
@@ -37,6 +41,13 @@ impl Config {
             keri_sidecar_url: var("KERI_SIDECAR_URL")
                 .unwrap_or_else(|| "http://keri-sidecar:50051".into()),
             opencorporates_api_key: var("OPENCORPORATES_API_KEY"),
+            write_key: var("RAETIA_WRITE_KEY"),
+            max_body_bytes: var("MAX_BODY_BYTES")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(64 * 1024),
+            request_timeout_secs: var("REQUEST_TIMEOUT_SECS")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(10),
         })
     }
 }

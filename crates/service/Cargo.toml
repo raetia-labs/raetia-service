@@ -30,6 +30,7 @@ sqlx = { workspace = true }
 vaultrs = { workspace = true }
 reqwest = { workspace = true }
 urlencoding = { workspace = true }
+subtle = { workspace = true }
 config = { workspace = true }
 dotenvy = { workspace = true }
 sha2 = { workspace = true }
