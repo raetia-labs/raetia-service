@@ -2,10 +2,8 @@
 
 mod health;
 mod keys;
+mod sign;
 mod tenants;
-// Added as Phase A fills in:
-// mod sign;
-// mod events;
 
 use crate::AppState;
 use axum::{
@@ -19,5 +17,8 @@ pub fn router(state: AppState) -> Router {
         .route("/", get(health::root))
         .route("/v1/tenants", post(tenants::create).get(tenants::list))
         .route("/v1/keys", post(keys::create).get(keys::list))
+        .route("/v1/sign", post(sign::create))
+        .route("/v1/events", get(sign::list))
+        .route("/v1/verify", get(sign::verify))
         .with_state(state)
 }
