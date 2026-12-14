@@ -157,7 +157,14 @@ pub async fn create(
         .actor
         .clone()
         .unwrap_or_else(|| format!("tenant:{tenant_id}"));
-    let now = chrono::Utc::now();
+    // Truncate to microseconds so the hash matches what Postgres TIMESTAMPTZ
+    // round-trips back when /v1/verify reads it. Nanosecond precision on
+    // write + microsecond storage on read would otherwise break the chain.
+    let now = {
+        let n = chrono::Utc::now();
+        chrono::DateTime::<chrono::Utc>::from_timestamp_micros(n.timestamp_micros())
+            .expect("now fits in micros")
+    };
 
     let payload_hash_hex: String = hex::encode(sha256(&payload, &[]));
     let metadata = serde_json::json!({
