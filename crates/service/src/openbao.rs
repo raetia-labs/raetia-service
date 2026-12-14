@@ -7,10 +7,11 @@
 //! Phase A uses the `transit` secrets engine for Ed25519 keys.
 //! Phase B will add raft storage, unseal keys, and HSM backing.
 
-use anyhow::Context;
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use vaultrs::api::transit::responses::ReadKeyData;
+use vaultrs::api::transit::KeyType;
 use vaultrs::client::{VaultClient, VaultClientSettingsBuilder};
 
 const TRANSIT_MOUNT: &str = "transit";
@@ -27,7 +28,6 @@ pub enum OpenBaoError {
     Shape(&'static str),
 }
 
-/// Thin facade over vaultrs so routes don't depend on it directly.
 pub struct OpenBao {
     client: VaultClient,
 }
@@ -44,28 +44,15 @@ impl OpenBao {
     }
 
     /// Mount the transit engine at `transit/` if it isn't mounted yet.
-    /// Idempotent — ignores the "already exists" error from OpenBao.
+    /// Idempotent — ignores "already in use".
     pub async fn ensure_transit_mounted(&self) -> Result<(), OpenBaoError> {
-        use vaultrs::api::sys::requests::EnableEngineDataConfigBuilder;
         use vaultrs::sys::mount;
 
-        let cfg = EnableEngineDataConfigBuilder::default()
-            .build()
-            .map_err(|e| OpenBaoError::Client(e.to_string()))?;
-
-        let opts = vaultrs::api::sys::requests::EnableEngineRequestBuilder::default()
-            .config(cfg)
-            .build()
-            .map_err(|e| OpenBaoError::Client(e.to_string()))?;
-
-        match mount::enable(&self.client, TRANSIT_MOUNT, "transit", Some(opts)).await {
+        match mount::enable(&self.client, TRANSIT_MOUNT, "transit", None).await {
             Ok(_) => Ok(()),
             Err(e) => {
                 let msg = e.to_string();
-                if msg.contains("path is already in use")
-                    || msg.contains("existing mount")
-                    || msg.contains("already in use")
-                {
+                if msg.contains("already in use") || msg.contains("existing mount") {
                     Ok(())
                 } else {
                     Err(OpenBaoError::Api(msg))
@@ -79,14 +66,12 @@ impl OpenBao {
         use vaultrs::api::transit::requests::CreateKeyRequestBuilder;
         use vaultrs::transit::key;
 
-        let opts = CreateKeyRequestBuilder::default()
-            .key_type("ed25519")
+        let mut opts = CreateKeyRequestBuilder::default();
+        opts.key_type(KeyType::Ed25519)
             .exportable(false)
-            .allow_plaintext_backup(false)
-            .build()
-            .map_err(|e| OpenBaoError::Client(e.to_string()))?;
+            .allow_plaintext_backup(false);
 
-        key::create(&self.client, TRANSIT_MOUNT, name, Some(opts))
+        key::create(&self.client, TRANSIT_MOUNT, name, Some(&mut opts))
             .await
             .map_err(|e| OpenBaoError::Api(e.to_string()))?;
 
@@ -101,52 +86,63 @@ impl OpenBao {
             .await
             .map_err(|e| OpenBaoError::Api(e.to_string()))?;
 
-        let latest = data.latest_version as u64;
-        let versions = data.keys;
-        let version_data = versions
-            .get(&latest.to_string())
-            .or_else(|| versions.values().next())
-            .ok_or(OpenBaoError::Shape("no key versions returned"))?;
-
-        let public_key = version_data
-            .get("public_key")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| OpenBaoError::MissingPublicKey(name.to_string()))?
-            .to_string();
+        let (version, public_key) = match &data.keys {
+            ReadKeyData::Asymmetric(m) => {
+                let (v_str, ad) = m
+                    .iter()
+                    .max_by_key(|(k, _)| k.parse::<u64>().unwrap_or(0))
+                    .ok_or(OpenBaoError::Shape("no asymmetric key versions"))?;
+                let v = v_str.parse::<u64>().unwrap_or(0);
+                let pk = ad.public_key.clone();
+                if pk.is_empty() {
+                    return Err(OpenBaoError::MissingPublicKey(name.to_string()));
+                }
+                (v, pk)
+            }
+            ReadKeyData::Symmetric(_) => {
+                return Err(OpenBaoError::Shape(
+                    "transit key is symmetric; expected asymmetric Ed25519",
+                ));
+            }
+        };
 
         Ok(KeyInfo {
             name: name.to_string(),
-            key_type: data.key_type,
-            version: latest,
+            key_type: key_type_slug(&data.key_type).to_string(),
+            version,
             public_key_b64: public_key,
         })
     }
 
-    /// Sign arbitrary bytes with the given transit key.
-    /// Returns the raw signature bytes.
+    /// Sign arbitrary bytes with the given transit key. Returns raw sig bytes.
     pub async fn sign(&self, name: &str, input: &[u8]) -> Result<Vec<u8>, OpenBaoError> {
-        use vaultrs::api::transit::requests::SignDataRequestBuilder;
         use vaultrs::transit::data;
 
-        let opts = SignDataRequestBuilder::default()
-            .prehashed(false)
-            .marshaling_algorithm("asn1")
-            .build()
-            .map_err(|e| OpenBaoError::Client(e.to_string()))?;
-
         let input_b64 = B64.encode(input);
-        let resp = data::sign(&self.client, TRANSIT_MOUNT, name, &input_b64, Some(opts))
+        let resp = data::sign(&self.client, TRANSIT_MOUNT, name, &input_b64, None)
             .await
             .map_err(|e| OpenBaoError::Api(e.to_string()))?;
 
-        // transit returns signatures as "vault:v1:<b64>" (prefix by convention).
+        // transit returns "vault:v1:<b64>"
         let sig_str = resp.signature;
         let (_prefix, b64) = sig_str
             .rsplit_once(':')
-            .ok_or(OpenBaoError::Shape("signature not in vault:v1:... form"))?;
-        B64.decode(b64).map_err(|e| OpenBaoError::Shape(
-            Box::leak(format!("signature base64 decode: {e}").into_boxed_str()),
-        ))
+            .ok_or(OpenBaoError::Shape("signature not in vault:vN:... form"))?;
+        B64.decode(b64)
+            .map_err(|_| OpenBaoError::Shape("signature base64 decode failed"))
+    }
+}
+
+fn key_type_slug(k: &KeyType) -> &'static str {
+    match k {
+        KeyType::Aes128Gcm96 => "aes128-gcm96",
+        KeyType::Aes256Gcm96 => "aes256-gcm96",
+        KeyType::Chacha20Poly1305 => "chacha20-poly1305",
+        KeyType::Ecdsa => "ecdsa-p256",
+        KeyType::Ed25519 => "ed25519",
+        KeyType::Rsa2048 => "rsa-2048",
+        KeyType::Rsa3072 => "rsa-3072",
+        KeyType::Rsa4096 => "rsa-4096",
     }
 }
 
@@ -158,7 +154,6 @@ pub struct KeyInfo {
     pub public_key_b64: String,
 }
 
-/// Convenience: build an opinionated transit key name for a (tenant, key) pair.
 pub fn key_name(tenant_id: uuid::Uuid, key_id: uuid::Uuid) -> String {
     format!("tenant-{tenant_id}-key-{key_id}")
 }
@@ -186,11 +181,5 @@ mod tests {
     #[test]
     fn transit_mount_const() {
         assert_eq!(transit_mount(), "transit");
-    }
-
-    // Anyhow trait usage just to keep the dep touched:
-    #[allow(dead_code)]
-    fn _unused_context(_e: anyhow::Error) -> anyhow::Result<()> {
-        Err(anyhow::anyhow!("x")).context("y")
     }
 }

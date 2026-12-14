@@ -2,7 +2,7 @@
 
 ## Reporting a vulnerability
 
-Please email **security@raetia.swiss** with:
+Please email **developer@chayus.com** with:
 
 - a description of the issue,
 - steps to reproduce (or a minimal PoC),
