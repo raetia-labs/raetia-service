@@ -2,7 +2,9 @@
 //!
 //! Phase A only. All POST/PUT/PATCH/DELETE under `/v1/*` must present
 //! `X-Raetia-Key: <value>` matching the service's `RAETIA_WRITE_KEY`
-//! env var. Reads (GET) are unauthenticated.
+//! env var. Reads (GET) are unauthenticated. A small allow-list of POST
+//! endpoints is exempted — notably `/v1/verify-signature`, which must be
+//! callable by independent verifiers who do not hold a Raetia-issued secret.
 //!
 //! Replace with per-tenant API keys once tenants exist (Phase A+).
 
@@ -20,6 +22,10 @@ use crate::AppState;
 
 const HEADER: &str = "X-Raetia-Key";
 
+/// Paths that are intentionally unauthenticated even for POST, because they
+/// must be usable by independent callers (verifiers, auditors, counterparties).
+const PUBLIC_POST_PATHS: &[&str] = &["/v1/verify-signature"];
+
 pub async fn require_write_key(
     State(state): State<AppState>,
     req: Request<Body>,
@@ -33,11 +39,15 @@ pub async fn require_write_key(
         return next.run(req).await;
     }
 
+    // Public verify endpoints: no key required.
+    let path = req.uri().path();
+    if PUBLIC_POST_PATHS.iter().any(|p| *p == path) {
+        return next.run(req).await;
+    }
+
     let expected = match state.config.write_key.as_deref() {
         Some(k) if !k.is_empty() => k,
         _ => {
-            // No key configured on the server — reject all writes. This is a
-            // safety fallback, not a deployment mode we want in prod.
             tracing::error!("RAETIA_WRITE_KEY not set; refusing all writes");
             return reject(StatusCode::SERVICE_UNAVAILABLE, "server write key not configured");
         }
@@ -49,7 +59,6 @@ pub async fn require_write_key(
         .and_then(|v: &HeaderValue| v.to_str().ok())
         .unwrap_or("");
 
-    // Constant-time comparison to avoid byte-timing oracles on the key.
     if expected.as_bytes().ct_eq(presented.as_bytes()).into() {
         next.run(req).await
     } else {
