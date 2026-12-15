@@ -30,6 +30,13 @@ updates:
     labels:
       - dependencies
       - ci
+    groups:
+      docker-actions:
+        patterns:
+          - "docker/*"
+      github-actions:
+        patterns:
+          - "actions/*"
 
   # Dockerfile base image
   - package-ecosystem: docker
