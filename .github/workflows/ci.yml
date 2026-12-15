@@ -90,29 +90,34 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      # Diagnostic: print findings to the log so we can see which CVEs hit us.
-      # Does not fail the job; the SARIF step below is the gate.
       # The scan job runs before `actions/checkout`, so pull .trivyignore
       # into the workspace so both Trivy steps can see it.
       - uses: actions/checkout@v7
-      - name: trivy image scan (table, diagnostic)
+      # Gate: table output so we see the CVE list in the log, and exit-code
+      # honors .trivyignore properly. We deliberately do NOT use SARIF as
+      # the gate: SARIF includes suppressed findings in its exit-code set
+      # (so GitHub Security still shows them), which means .trivyignore
+      # doesn't actually stop the job from failing in SARIF mode.
+      - name: trivy image scan (table, gate)
         uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: ghcr.io/raetia-labs/raetia-service@${{ needs.image.outputs.digest }}
           format: table
           severity: CRITICAL,HIGH
-          exit-code: "0"
+          exit-code: "1"
           ignore-unfixed: true
           vuln-type: os,library
           trivyignores: .trivyignore
-      - name: trivy image scan (sarif, gate)
+      # Upload-only: SARIF for the GitHub Security dashboard. Never fails
+      # the build; the table step above is the gate.
+      - name: trivy image scan (sarif, upload-only)
         uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: ghcr.io/raetia-labs/raetia-service@${{ needs.image.outputs.digest }}
           format: sarif
           output: trivy.sarif
           severity: CRITICAL,HIGH
-          exit-code: "1"
+          exit-code: "0"
           ignore-unfixed: true
           vuln-type: os,library
           trivyignores: .trivyignore
