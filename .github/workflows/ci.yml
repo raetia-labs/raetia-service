@@ -139,19 +139,17 @@ jobs:
             cd /opt/raetia-deploy
 
             # Verify the image was signed by this repo's CI via cosign+Sigstore.
-            # Soft-fail for now; flip to hard-fail once every build on main is signed.
-            if command -v cosign >/dev/null 2>&1; then
-              if cosign verify ghcr.io/raetia-labs/raetia-service:latest \
-                   --certificate-identity-regexp "^https://github.com/raetia-labs/raetia-service" \
-                   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-                   >/dev/null 2>&1; then
-                echo "image signature: verified"
-              else
-                echo "WARNING: image signature could not be verified; proceeding anyway (soft-fail)"
-              fi
-            else
-              echo "WARNING: cosign not installed on VPS; skipping image verification"
+            # HARD-FAIL: if the signature does not verify, the deploy stops.
+            if ! command -v cosign >/dev/null 2>&1; then
+              echo "ERROR: cosign not installed on VPS. Install it before deploying." >&2
+              exit 1
             fi
+
+            cosign verify ghcr.io/raetia-labs/raetia-service:latest \
+              --certificate-identity-regexp "^https://github.com/raetia-labs/raetia-service" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+              >/dev/null
+            echo "image signature: verified"
 
             docker compose -f compose/docker-compose.yml --env-file .env pull service
             docker compose -f compose/docker-compose.yml --env-file .env up -d service
