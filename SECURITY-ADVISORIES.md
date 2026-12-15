@@ -1,13 +1,59 @@
 # Security advisories — accepted risks (Phase A)
 
-`cargo audit` runs on every CI build and fails on any warning not listed
-below. Each entry here is an advisory we have reviewed, triaged as not
-exploitable in our code path, and accepted for the Phase A PoC. Before
-signing any customer pilot, every entry in this file is reviewed and the
-risk acceptance refreshed.
+`cargo audit` and Trivy both run on every CI build and fail on any
+finding not listed below. Each entry here is an advisory we have
+reviewed, triaged as not exploitable in our code path, and accepted for
+the Phase A PoC. Before signing any customer pilot, every entry in this
+file is reviewed and the risk acceptance refreshed.
 
-The matching `--ignore` flags live in `.github/workflows/ci.yml` (audit
-job). Keep the two lists in sync.
+- cargo audit ignores live in `.github/workflows/ci.yml` (audit job).
+- Trivy image-scan ignores live in `.trivyignore` at the repo root.
+
+Keep those files and this file in sync.
+
+---
+
+# Container image (Trivy)
+
+## CVE-2026-136270 — glibc 2.36-9+deb12u14 (libc6)
+
+**What:** privilege escalation in AT_SECURE programs via the
+`OUTPUT_CHARSET` environment variable.
+
+**How we pull it:** base image `gcr.io/distroless/cc-debian12:nonroot`.
+Fixed upstream in `2.36-9+deb12u15`; the distroless image has not yet
+been rebuilt with it.
+
+**Why it is acceptable here:** the vulnerability requires a setuid
+binary to be executed with attacker-controlled environment. Our image
+contains no setuid binaries, and the service runs as the unprivileged
+`nonroot` user. There is no process in the container that becomes
+AT_SECURE on exec.
+
+**Re-evaluate when:** distroless publishes a rebuilt image containing
+the patched glibc; we drop the ignore and let the scan pass clean.
+
+---
+
+## CVE-2026-84782 — openssl 3.0.20-1~deb12u2 (libssl3)
+
+**What:** information disclosure via DTLS handshake retransmission.
+
+**How we pull it:** base image `gcr.io/distroless/cc-debian12:nonroot`.
+Fixed upstream in `3.0.22-1~deb12u2`; the distroless image has not yet
+been rebuilt with it.
+
+**Why it is acceptable here:** the service never terminates DTLS. TLS
+termination for inbound traffic is done by Caddy (plain TLS, not DTLS).
+The Rust HTTP/DB stack (reqwest / sqlx / rustls) does TCP+TLS only. The
+vulnerable DTLS code path is linked but never entered.
+
+**Re-evaluate when:** distroless publishes a rebuilt image containing
+the patched openssl.
+
+---
+
+# Rust dependencies (cargo audit)
 
 ---
 

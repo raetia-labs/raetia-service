@@ -1,0 +1,14 @@
+# Vulnerabilities accepted for Phase A. Each entry has a matching section
+# in SECURITY-ADVISORIES.md explaining why it is not exploitable in our
+# deployment and when we will re-evaluate.
+#
+# Keep this file and SECURITY-ADVISORIES.md in sync.
+
+# glibc AT_SECURE privilege escalation via OUTPUT_CHARSET — requires a
+# setuid binary. Our image has none; service runs as nonroot.
+CVE-2026-136270
+
+# openssl DTLS handshake retransmission info disclosure — our service
+# never terminates DTLS; Caddy does plain TLS termination and the Rust
+# stack (reqwest / sqlx / rustls) does TCP+TLS only.
+CVE-2026-84782

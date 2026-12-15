@@ -92,6 +92,9 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       # Diagnostic: print findings to the log so we can see which CVEs hit us.
       # Does not fail the job; the SARIF step below is the gate.
+      # The scan job runs before `actions/checkout`, so pull .trivyignore
+      # into the workspace so both Trivy steps can see it.
+      - uses: actions/checkout@v4
       - name: trivy image scan (table, diagnostic)
         uses: aquasecurity/trivy-action@v0.36.0
         with:
@@ -101,6 +104,7 @@ jobs:
           exit-code: "0"
           ignore-unfixed: true
           vuln-type: os,library
+          trivyignores: .trivyignore
       - name: trivy image scan (sarif, gate)
         uses: aquasecurity/trivy-action@v0.36.0
         with:
@@ -111,6 +115,7 @@ jobs:
           exit-code: "1"
           ignore-unfixed: true
           vuln-type: os,library
+          trivyignores: .trivyignore
       - name: upload scan to GitHub Security
         if: always()
         uses: github/codeql-action/upload-sarif@v3
