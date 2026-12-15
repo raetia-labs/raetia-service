@@ -182,3 +182,55 @@ jobs:
             docker compose -f compose/docker-compose.yml --env-file .env pull service
             docker compose -f compose/docker-compose.yml --env-file .env up -d service
             docker compose -f compose/docker-compose.yml --env-file .env ps service
+
+  smoke:
+    needs: deploy
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: wait for the fresh container to settle
+        run: sleep 20
+      - name: install jq (ubuntu runners have it, but be explicit)
+        run: command -v jq >/dev/null || sudo apt-get update && sudo apt-get install -y jq
+      - name: run smoke
+        env:
+          SMOKE_URL:        https://api.raetia.swiss
+          SMOKE_WRITE_KEY:  ${{ secrets.SMOKE_WRITE_KEY }}
+          SMOKE_TENANT_ID:  ${{ secrets.SMOKE_TENANT_ID }}
+          SMOKE_KEY_ID:     ${{ secrets.SMOKE_KEY_ID }}
+        run: bash scripts/smoke.sh
+
+  cli-smoke:
+    # Exercises the raetiactl binary itself against the same sentinel the
+    # HTTP smoke uses. Read-only subset only — we don't want two sign
+    # events per deploy polluting the chain, and the HTTP smoke already
+    # covers sign+verify.
+    needs: smoke
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: build raetiactl
+        run: cargo build --release -p raetiactl
+      - name: raetiactl health
+        run: ./target/release/raetiactl --url https://api.raetia.swiss health
+      - name: raetiactl lei lookup (Novartis AG)
+        run: ./target/release/raetiactl lei lookup 5493007HIVTX6SY6XD66
+      - name: raetiactl key list
+        env:
+          RAETIA_URL:       https://api.raetia.swiss
+          RAETIA_WRITE_KEY: ${{ secrets.SMOKE_WRITE_KEY }}
+        run: ./target/release/raetiactl key list --tenant ${{ secrets.SMOKE_TENANT_ID }}
+      - name: raetiactl events list
+        env:
+          RAETIA_URL:       https://api.raetia.swiss
+          RAETIA_WRITE_KEY: ${{ secrets.SMOKE_WRITE_KEY }}
+        run: ./target/release/raetiactl events list --tenant ${{ secrets.SMOKE_TENANT_ID }} --limit 5
+      - name: raetiactl events verify-chain
+        env:
+          RAETIA_URL:       https://api.raetia.swiss
+          RAETIA_WRITE_KEY: ${{ secrets.SMOKE_WRITE_KEY }}
+        run: ./target/release/raetiactl events verify-chain --tenant ${{ secrets.SMOKE_TENANT_ID }}

@@ -192,3 +192,35 @@ pub enum LeiCmd {
     /// Resolve an LEI against api.gleif.org (bypasses the service; no auth).
     Lookup { lei: String },
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    /// Clap's debug_assert walks the command tree and panics on malformed
+    /// definitions: duplicate flags, broken `requires`/`conflicts_with`
+    /// references, bad default values, subcommand name collisions, etc.
+    /// One test per subcommand group would be no better coverage than
+    /// walking the root once.
+    #[test]
+    fn cli_definition_is_valid() {
+        Cli::command().debug_assert();
+    }
+
+    /// Spot-check that help renders for every top-level and every
+    /// nested subcommand — a help-render panic is a common symptom of
+    /// a malformed derive attribute that debug_assert doesn't catch.
+    #[test]
+    fn help_renders_for_every_subcommand() {
+        fn walk(cmd: &mut clap::Command) {
+            // force help generation
+            let _ = cmd.render_help();
+            for sub in cmd.get_subcommands_mut() {
+                walk(sub);
+            }
+        }
+        let mut root = Cli::command();
+        walk(&mut root);
+    }
+}
