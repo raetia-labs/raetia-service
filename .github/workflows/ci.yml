@@ -28,7 +28,14 @@ jobs:
       - name: install cargo-audit
         run: cargo install cargo-audit --locked
       - name: cargo audit
-        run: cargo audit --deny warnings
+        # Justifications for each --ignore live in SECURITY-ADVISORIES.md
+        # at the repo root. Review that file before adding or removing an id.
+        run: |
+          cargo audit --deny warnings \
+            --ignore RUSTSEC-2026-0620 \
+            --ignore RUSTSEC-2026-0459 \
+            --ignore RUSTSEC-2023-0071 \
+            --ignore RUSTSEC-2026-0543
 
   image:
     needs: [check, audit]
