@@ -105,6 +105,12 @@ async fn main() -> anyhow::Result<()> {
         openbao,
     };
 
+    // One-time backfill: for any tenant that lacks a legal_name (because it
+    // was created before the 0002 migration), re-fetch its GLEIF record and
+    // populate. Non-fatal: logs and moves on if the lookup fails so a cold
+    // Postgres doesn't hold up startup.
+    backfill_legal_names(&state).await;
+
     let app = Router::new()
         .merge(routes::router(state.clone()))
         // Auth: require X-Raetia-Key on all mutating methods.
@@ -123,4 +129,50 @@ async fn main() -> anyhow::Result<()> {
 
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+/// Fills `legal_name` for any tenant row where it is empty by looking up
+/// the GLEIF record. Runs once at startup. Failures are logged and skipped
+/// so a flaky GLEIF cannot stop the service from booting.
+async fn backfill_legal_names(state: &AppState) {
+    let candidates: Result<Vec<(uuid::Uuid, String)>, _> = sqlx::query_as(
+        "SELECT tenant_id, v_lei FROM tenants
+         WHERE (legal_name IS NULL OR legal_name = '') AND v_lei IS NOT NULL",
+    )
+    .fetch_all(&state.db)
+    .await;
+
+    let rows = match candidates {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(error = ?e, "legal_name backfill query failed; skipping");
+            return;
+        }
+    };
+
+    if rows.is_empty() {
+        tracing::info!("legal_name backfill: nothing to do");
+        return;
+    }
+    tracing::info!(count = rows.len(), "legal_name backfill: starting");
+
+    for (tenant_id, lei) in rows {
+        match state.gleif.lookup(&lei).await {
+            Ok(rec) => {
+                if let Err(e) = sqlx::query("UPDATE tenants SET legal_name = $1 WHERE tenant_id = $2")
+                    .bind(&rec.legal_name)
+                    .bind(tenant_id)
+                    .execute(&state.db)
+                    .await
+                {
+                    tracing::warn!(%tenant_id, lei = %lei, error = ?e, "legal_name backfill UPDATE failed");
+                } else {
+                    tracing::info!(%tenant_id, lei = %lei, legal_name = %rec.legal_name, "legal_name backfilled");
+                }
+            }
+            Err(e) => {
+                tracing::warn!(%tenant_id, lei = %lei, error = ?e, "GLEIF lookup failed during backfill; leaving legal_name empty");
+            }
+        }
+    }
 }

@@ -4,13 +4,26 @@
 FROM rust:1-bookworm AS builder
 WORKDIR /src
 
+# Which Cargo features to build with. Overridable at build time:
+#   docker build --build-arg CARGO_FEATURES="" ...                 # production/pilot build
+#   docker build --build-arg CARGO_FEATURES="demo" ...             # demo build (default)
+#
+# The `demo` feature enables the /v1/demo/* endpoints that back
+# demo.raetia.swiss (per-user sandbox tenants). Pilots/customers should
+# build without it. See crates/service/Cargo.toml for the rationale.
+ARG CARGO_FEATURES=demo
+
 # Copy everything and build in one step.
 # We rely on BuildKit's remote cache (GHA cache in CI) for dep-reuse across runs,
 # not on a dockerfile-local dummy-main trick.
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo build --release -p raetia-service && \
+    if [ -n "$CARGO_FEATURES" ]; then \
+        cargo build --release -p raetia-service --features "$CARGO_FEATURES"; \
+    else \
+        cargo build --release -p raetia-service; \
+    fi && \
     cp target/release/raetia-service /tmp/raetia-service && \
     strip /tmp/raetia-service
 

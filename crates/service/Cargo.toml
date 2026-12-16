@@ -11,6 +11,34 @@ rust-version.workspace = true
 name = "raetia-service"
 path = "src/main.rs"
 
+# ----------------------------------------------------------------------
+# Feature flags.
+#
+#   demo — enable the /v1/demo/* endpoints that back demo.raetia.swiss
+#          (per-user sandbox tenants + reset). These endpoints are NOT
+#          part of the stable public API; they exist only to support the
+#          demo site's concurrent-viewer UX. Production/pilot builds
+#          should compile WITHOUT this feature so demo endpoints are
+#          absent from the binary and the attack surface.
+#
+#          Build commands:
+#            production/pilot:  cargo build --release
+#            demo deployment:   cargo build --release --features demo
+#
+#          The underlying DB columns (is_sandbox, sandbox_owner) always
+#          exist — migration 0002 adds them unconditionally. They are
+#          harmless on a core build and keep the migration history clean
+#          whether or not the feature is compiled in.
+#
+# Future (Phase C or on first on-prem pilot): the demo module is
+# deliberately self-contained in src/routes/demo.rs with no reverse
+# dependencies, so lifting it into a separate `raetia-demo-service`
+# binary — or a separate GitHub repo — is a move+rename, not a rewrite.
+# ----------------------------------------------------------------------
+[features]
+default = []
+demo = []
+
 [dependencies]
 raetia-common = { path = "../common" }
 

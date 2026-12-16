@@ -122,11 +122,13 @@ pub async fn create(
         let lei = lei_in.trim().to_uppercase();
         validate_lei(&lei)?;
 
-        let existing: Option<(Uuid,)> =
-            sqlx::query_as("SELECT tenant_id FROM tenants WHERE v_lei = $1 LIMIT 1")
-                .bind(&lei)
-                .fetch_optional(&state.db)
-                .await?;
+        let existing: Option<(Uuid,)> = sqlx::query_as(
+            "SELECT tenant_id FROM tenants
+             WHERE v_lei = $1 AND is_sandbox = FALSE LIMIT 1",
+        )
+        .bind(&lei)
+        .fetch_optional(&state.db)
+        .await?;
         if existing.is_some() {
             return Err(TenantError::AlreadyExists);
         }
@@ -140,11 +142,13 @@ pub async fn create(
     let oc_record: Option<OcRecord> = if let Some(cref) = &req.company_ref {
         let record = state.opencorporates.lookup(cref).await?;
 
-        let existing: Option<(Uuid,)> =
-            sqlx::query_as("SELECT tenant_id FROM tenants WHERE p_lei = $1 LIMIT 1")
-                .bind(&record.p_lei)
-                .fetch_optional(&state.db)
-                .await?;
+        let existing: Option<(Uuid,)> = sqlx::query_as(
+            "SELECT tenant_id FROM tenants
+             WHERE p_lei = $1 AND is_sandbox = FALSE LIMIT 1",
+        )
+        .bind(&record.p_lei)
+        .fetch_optional(&state.db)
+        .await?;
         if existing.is_some() {
             return Err(TenantError::AlreadyExists);
         }
@@ -178,14 +182,23 @@ pub async fn create(
     let lei_opt = gleif_record.as_ref().map(|g| g.lei.clone());
     let plei_opt = oc_record.as_ref().map(|o| o.p_lei.clone());
 
+    // Legal name for cert subjects (ETSI 319 412-1) and reporting.
+    // Prefer GLEIF (authoritative for LEI holders); fall back to OpenCorporates.
+    let legal_name = gleif_record
+        .as_ref()
+        .map(|g| g.legal_name.clone())
+        .or_else(|| oc_record.as_ref().map(|o| o.name.clone()))
+        .unwrap_or_else(|| display.clone());
+
     sqlx::query(
-        "INSERT INTO tenants (tenant_id, p_lei, v_lei, display, metadata)
-         VALUES ($1, $2, $3, $4, $5)",
+        "INSERT INTO tenants (tenant_id, p_lei, v_lei, display, legal_name, metadata)
+         VALUES ($1, $2, $3, $4, $5, $6)",
     )
     .bind(tenant_id)
     .bind(plei_opt.as_deref())
     .bind(lei_opt.as_deref())
     .bind(&display)
+    .bind(&legal_name)
     .bind(SqlxJson(serde_json::json!({
         "gleif": &gleif_record,
         "opencorporates": &oc_record,
@@ -221,6 +234,8 @@ pub struct TenantSummary {
 pub async fn list(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<TenantSummary>>, TenantError> {
+    // Default listing excludes sandboxes (per-user demo scratch tenants).
+    // A dedicated admin endpoint can surface those when we need them.
     let rows: Vec<(
         Uuid,
         Option<String>,
@@ -230,6 +245,7 @@ pub async fn list(
     )> = sqlx::query_as(
         "SELECT tenant_id, p_lei, v_lei, display, created_at
          FROM tenants
+         WHERE is_sandbox = FALSE
          ORDER BY created_at DESC
          LIMIT 100",
     )

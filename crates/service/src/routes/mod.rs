@@ -1,5 +1,12 @@
 //! HTTP route composition.
+//!
+//! The `demo` module and its routes are gated behind the `demo` Cargo
+//! feature. Production/pilot builds compile without it so the demo-only
+//! endpoints are not present in the binary. See `crates/service/Cargo.toml`
+//! for the extraction-path rationale.
 
+#[cfg(feature = "demo")]
+mod demo;
 mod health;
 mod keys;
 mod sign;
@@ -13,7 +20,8 @@ use axum::{
 };
 
 pub fn router(state: AppState) -> Router {
-    Router::new()
+    #[allow(unused_mut)] // mut needed only when the `demo` feature is on
+    let mut r = Router::new()
         .route("/health", get(health::health))
         .route("/", get(health::root))
         .route("/v1/tenants", post(tenants::create).get(tenants::list))
@@ -21,6 +29,15 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/sign", post(sign::create))
         .route("/v1/events", get(sign::list))
         .route("/v1/verify", get(sign::verify))
-        .route("/v1/verify-signature", post(verify_signature::verify))
-        .with_state(state)
+        .route("/v1/verify-signature", post(verify_signature::verify));
+
+    #[cfg(feature = "demo")]
+    {
+        tracing::info!("compiled with `demo` feature — /v1/demo/* endpoints enabled");
+        r = r
+            .route("/v1/demo/sandbox/provision", post(demo::provision))
+            .route("/v1/demo/sandbox/reset", post(demo::reset));
+    }
+
+    r.with_state(state)
 }

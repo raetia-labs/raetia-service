@@ -14,8 +14,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: check
         run: cargo check --workspace --all-targets
+      - name: check (with demo feature)
+        # Belt-and-braces: the Docker build enables `demo` by default,
+        # but `cargo check --workspace` does not activate it. Make sure
+        # both flavors compile.
+        run: cargo check -p raetia-service --features demo --all-targets
       - name: test
         run: cargo test --workspace
+      - name: test (with demo feature)
+        run: cargo test -p raetia-service --features demo
 
   audit:
     runs-on: ubuntu-24.04
