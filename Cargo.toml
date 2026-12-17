@@ -39,3 +39,11 @@ config = "0.14"
 dotenvy = "0.15"
 sha2 = "0.10"
 hex = "0.4"
+
+# --- Phase B·E1a: PKI verification side ---
+# Phase B issues certs via OpenBao's native PKI secrets engine (not Rust-
+# side cert generation), so we only need the READ side here. x509-parser
+# parses tenant certs and validates them against our configured trust
+# anchors. Phase B·E3 will add more anchors (GLEIF vLEI root, EU LOTL,
+# …) — this crate is permissive enough to handle any of them.
+x509-parser = "0.16"

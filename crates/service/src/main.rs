@@ -14,6 +14,7 @@ mod config;
 mod error;
 mod identity;
 mod openbao;
+mod pki;
 mod routes;
 
 use anyhow::Context;
