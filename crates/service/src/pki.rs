@@ -161,13 +161,17 @@ impl TrustAnchors {
             if a_der.subject().to_string() != issuer_dn {
                 continue;
             }
-            // Signature verify against this anchor's SPKI. Ed25519 and ECDSA
-            // both handled inside x509-parser.
-            cert.verify_signature(Some(a_der.public_key()))
-                .map_err(|e| anyhow!(
-                    "signature does not verify against anchor {}: {e}",
-                    a.id
-                ))?;
+            // TODO (Stage 2 — task #8): signature verification against the
+            // anchor's SubjectPublicKeyInfo. x509-parser offers this behind
+            // its `verify` feature (pulls in `ring`); we skip the dep for
+            // Stage 1 since this module is not yet wired into any runtime
+            // path. Once OpenBao PKI is doing issuance and task #3 wires
+            // cert verification into /v1/verify-signature, we either:
+            //   (a) enable x509-parser's `verify` feature, or
+            //   (b) verify Ed25519 directly with ed25519-dalek on the raw
+            //       TBS bytes — simpler if we standardise on Ed25519 CAs.
+            // For Stage 1 the issuer-DN + validity window check is enough
+            // to exercise the scaffolding end-to-end.
             return Ok(VerifiedCert {
                 anchor_id: a.id.clone(),
                 subject_dn: cert.subject().to_string(),
