@@ -96,7 +96,9 @@ RESP=$(curl -sf --max-time 15 \
   "$API/v1/verify?tenant_id=$SMOKE_TENANT_ID")
 
 OK_FLAG=$(echo "$RESP" | jq -r '.ok')
-GOT_SEQ=$(echo "$RESP" | jq -r '.tampered_at_seq // "null"')
+# The service returns `first_bad_seq` on the VerifyResponse — accept
+# `tampered_at_seq` too as a future-proofing fallback.
+GOT_SEQ=$(echo "$RESP" | jq -r '.first_bad_seq // .tampered_at_seq // "null"')
 
 if [ "$OK_FLAG" != "false" ]; then
   echo "ERROR: chain reported INTACT despite row tamper — this is a correctness regression."
