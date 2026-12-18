@@ -339,3 +339,22 @@ jobs:
             chmod +x /tmp/db-tamper-smoke.sh
             bash /tmp/db-tamper-smoke.sh
             rm -f /tmp/db-tamper-smoke.sh
+
+  demo-smoke:
+    # Tier-A demo smoke: the HTTP surface of demo.raetia.swiss. Catches
+    # Caddy site-block regressions (basic_auth + CSP + security headers),
+    # /demo-api reverse-proxy misconfig (X-Raetia-Key / X-Demo-User
+    # header injection), Let's Encrypt renewal failure, and dead HTML.
+    needs: smoke
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: install jq (usually present on ubuntu runners)
+        run: command -v jq >/dev/null || sudo apt-get update && sudo apt-get install -y jq
+      - name: run demo smoke
+        env:
+          DEMO_URL:              https://demo.raetia.swiss
+          DEMO_BASIC_AUTH_USER:  ${{ secrets.DEMO_BASIC_AUTH_USER }}
+          DEMO_BASIC_AUTH_PASS:  ${{ secrets.DEMO_BASIC_AUTH_PASS }}
+        run: bash scripts/demo-smoke.sh
