@@ -292,3 +292,50 @@ jobs:
           RAETIA_URL:       https://api.raetia.swiss
           RAETIA_WRITE_KEY: ${{ secrets.SMOKE_WRITE_KEY }}
         run: ./target/release/raetiactl events verify-chain --tenant ${{ secrets.SMOKE_TENANT_ID }}
+
+  db-tamper-smoke:
+    # Tier-2 smoke: the chain-correctness regression check. SSHes into the
+    # VPS, directly modifies a row in the events table via psql, and
+    # verifies that GET /v1/verify reports ok=false with the right
+    # tampered_at_seq, then restores. This catches canonicalization or
+    # hash-link regressions that the HTTP smoke (fresh sentinel each run)
+    # would miss, because this test reads existing persistent state.
+    #
+    # The script itself ships in scripts/db-tamper-smoke.sh and lives on
+    # the repo; we scp it to /tmp on the VPS each run to pick up changes.
+    needs: smoke
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: copy the tamper script to VPS /tmp
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host:     ${{ secrets.DEPLOY_SSH_HOST }}
+          username: ${{ secrets.DEPLOY_SSH_USER }}
+          key:      ${{ secrets.DEPLOY_SSH_KEY }}
+          port:     22
+          source:   scripts/db-tamper-smoke.sh
+          target:   /tmp/
+          strip_components: 1
+      - name: run db-tamper-smoke on VPS
+        uses: appleboy/ssh-action@v1
+        env:
+          SMOKE_URL:        https://api.raetia.swiss
+          SMOKE_WRITE_KEY:  ${{ secrets.SMOKE_WRITE_KEY }}
+          SMOKE_TENANT_ID:  ${{ secrets.SMOKE_TENANT_ID }}
+        with:
+          host:     ${{ secrets.DEPLOY_SSH_HOST }}
+          username: ${{ secrets.DEPLOY_SSH_USER }}
+          key:      ${{ secrets.DEPLOY_SSH_KEY }}
+          port:     22
+          envs: SMOKE_URL,SMOKE_WRITE_KEY,SMOKE_TENANT_ID
+          script: |
+            set -euo pipefail
+            # Pull POSTGRES_USER + POSTGRES_DB from the deploy .env
+            set -a
+            . <(grep -E '^(POSTGRES_USER|POSTGRES_DB)=' /opt/raetia-deploy/.env)
+            set +a
+            chmod +x /tmp/db-tamper-smoke.sh
+            bash /tmp/db-tamper-smoke.sh
+            rm -f /tmp/db-tamper-smoke.sh
