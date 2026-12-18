@@ -289,7 +289,7 @@ pub fn build_tenant_tbs(id: &TenantCsrIdentity) -> Result<Vec<u8>> {
     use spki::{AlgorithmIdentifierOwned, SubjectPublicKeyInfoOwned};
     use x509_cert::{
         attr::{AttributeTypeAndValue, AttributeValue},
-        name::{Name, RdnSequence, RelativeDistinguishedName},
+        name::{Name, RelativeDistinguishedName},
         request::{CertReqInfo, Version},
     };
 
@@ -333,7 +333,9 @@ pub fn build_tenant_tbs(id: &TenantCsrIdentity) -> Result<Vec<u8>> {
         push_rdn(&mut rdns, oid_org_id, &value)?;
     }
 
-    let subject = Name(RdnSequence(rdns));
+    // x509-cert 0.2: `Name` and `RdnSequence` are both type aliases for
+    // `Vec<RelativeDistinguishedName>`, not newtypes — pass the Vec in.
+    let subject: Name = rdns;
 
     // --- 2. Build SubjectPublicKeyInfo for Ed25519 -----------------------
     let ed25519_oid: const_oid::ObjectIdentifier = "1.3.101.112".parse()
@@ -364,7 +366,7 @@ pub fn build_tenant_tbs(id: &TenantCsrIdentity) -> Result<Vec<u8>> {
 /// Ed25519 signature over those bytes (from OpenBao transit/sign), produce
 /// the complete PEM-encoded PKCS#10 CSR for submission to OpenBao PKI.
 pub fn assemble_tenant_csr(tbs_der: &[u8], signature: &[u8]) -> Result<String> {
-    use der::{asn1::BitString, Decode, Encode, EncodePem};
+    use der::{asn1::BitString, Decode, EncodePem};
     use spki::AlgorithmIdentifierOwned;
     use x509_cert::request::{CertReq, CertReqInfo};
 
