@@ -289,7 +289,7 @@ pub fn build_tenant_tbs(id: &TenantCsrIdentity) -> Result<Vec<u8>> {
     use spki::{AlgorithmIdentifierOwned, SubjectPublicKeyInfoOwned};
     use x509_cert::{
         attr::{AttributeTypeAndValue, AttributeValue},
-        name::{Name, RelativeDistinguishedName},
+        name::{Name, RdnSequence, RelativeDistinguishedName},
         request::{CertReqInfo, Version},
     };
 
@@ -333,9 +333,9 @@ pub fn build_tenant_tbs(id: &TenantCsrIdentity) -> Result<Vec<u8>> {
         push_rdn(&mut rdns, oid_org_id, &value)?;
     }
 
-    // x509-cert 0.2: `Name` and `RdnSequence` are both type aliases for
-    // `Vec<RelativeDistinguishedName>`, not newtypes — pass the Vec in.
-    let subject: Name = rdns;
+    // x509-cert 0.2: `Name` is a type alias for `RdnSequence`, which IS
+    // a tuple-struct wrapper around `Vec<RelativeDistinguishedName>`.
+    let subject: Name = RdnSequence(rdns);
 
     // --- 2. Build SubjectPublicKeyInfo for Ed25519 -----------------------
     let ed25519_oid: const_oid::ObjectIdentifier = "1.3.101.112".parse()
