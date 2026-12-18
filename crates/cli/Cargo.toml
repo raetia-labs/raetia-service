@@ -15,7 +15,6 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 base64.workspace = true
-chrono.workspace = true
 clap = { version = "4", features = ["derive", "env"] }
 comfy-table = "7"
 dirs = "5"

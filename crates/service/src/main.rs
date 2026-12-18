@@ -120,8 +120,15 @@ async fn main() -> anyhow::Result<()> {
             auth::require_write_key,
         ))
         // Safety defaults: body size and per-request timeout.
+        // `with_status_code` lets us return a standards-compliant 504 on
+        // server-side timeout (rather than the default 408, which is for
+        // *client*-side slow send). 408 vs 504 matters when a caller is
+        // debugging a stuck upstream like GLEIF or OpenCorporates.
         .layer(RequestBodyLimitLayer::new(cfg.max_body_bytes))
-        .layer(TimeoutLayer::new(Duration::from_secs(cfg.request_timeout_secs)))
+        .layer(TimeoutLayer::with_status_code(
+            Duration::from_secs(cfg.request_timeout_secs),
+            axum::http::StatusCode::GATEWAY_TIMEOUT,
+        ))
         .layer(TraceLayer::new_for_http());
 
     let addr: SocketAddr = cfg.bind_address.parse()?;
