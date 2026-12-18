@@ -292,3 +292,60 @@ pub async fn reset(
         tenant_ids,
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderMap;
+
+    fn hm_with(user: &str) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(DEMO_USER_HEADER, user.parse().unwrap());
+        h
+    }
+
+    #[test]
+    fn demo_user_accepts_typical_basic_auth_principals() {
+        assert_eq!(demo_user(&hm_with("chandra")).unwrap(),     "chandra");
+        assert_eq!(demo_user(&hm_with("demo-viewer")).unwrap(), "demo-viewer");
+        assert_eq!(demo_user(&hm_with("user_1")).unwrap(),      "user_1");
+        assert_eq!(demo_user(&hm_with("a.b.c")).unwrap(),       "a.b.c");
+    }
+
+    #[test]
+    fn demo_user_lowercases_and_trims() {
+        // Caddy forwards the principal verbatim; we normalise so the same
+        // principal can't end up with two sandboxes via a case difference.
+        assert_eq!(demo_user(&hm_with("CHANDRA")).unwrap(),  "chandra");
+        assert_eq!(demo_user(&hm_with("  chandra  ")).unwrap(), "chandra");
+        assert_eq!(demo_user(&hm_with("Demo-Viewer")).unwrap(), "demo-viewer");
+    }
+
+    #[test]
+    fn demo_user_rejects_missing_or_empty() {
+        let empty = HeaderMap::new();
+        assert!(matches!(demo_user(&empty), Err(DemoError::NoUser)));
+        assert!(matches!(demo_user(&hm_with("")), Err(DemoError::NoUser)));
+        assert!(matches!(demo_user(&hm_with("   ")), Err(DemoError::NoUser)));
+    }
+
+    #[test]
+    fn demo_user_rejects_bad_chars() {
+        // Anything outside [a-z0-9-_.] after lowercasing is rejected so the
+        // user slug can be safely used as a sandbox owner string and later as
+        // part of a tenant display label.
+        assert!(matches!(demo_user(&hm_with("bad user")),   Err(DemoError::BadUser))); // space
+        assert!(matches!(demo_user(&hm_with("bad!user")),   Err(DemoError::BadUser))); // punctuation
+        assert!(matches!(demo_user(&hm_with("bad/user")),   Err(DemoError::BadUser))); // slash
+        assert!(matches!(demo_user(&hm_with("us<script>")), Err(DemoError::BadUser))); // XSS-ish
+    }
+
+    #[test]
+    fn demo_user_rejects_overlong() {
+        let long = "a".repeat(MAX_USERNAME_LEN + 1);
+        assert!(matches!(demo_user(&hm_with(&long)), Err(DemoError::BadUser)));
+
+        let edge = "a".repeat(MAX_USERNAME_LEN);
+        assert_eq!(demo_user(&hm_with(&edge)).unwrap(), edge);
+    }
+}

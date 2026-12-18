@@ -264,3 +264,77 @@ pub async fn list(
             .collect(),
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // --- validate_lei -----------------------------------------------------
+
+    #[test]
+    fn validate_lei_accepts_canonical_20_alphanumeric() {
+        // Novartis AG's actual LEI.
+        assert!(validate_lei("5493007HIVTX6SY6XD66").is_ok());
+        // Lonza Group AG.
+        assert!(validate_lei("549300EFW4H2TCZ71055").is_ok());
+        // Clariant AG.
+        assert!(validate_lei("529900VSEKBY7TMPP349").is_ok());
+    }
+
+    #[test]
+    fn validate_lei_rejects_wrong_length() {
+        assert!(validate_lei("").is_err());
+        assert!(validate_lei("SHORT").is_err());
+        assert!(validate_lei("5493007HIVTX6SY6XD6").is_err()); // 19 chars
+        assert!(validate_lei("5493007HIVTX6SY6XD666").is_err()); // 21 chars
+    }
+
+    #[test]
+    fn validate_lei_rejects_non_alphanumeric() {
+        assert!(validate_lei("5493007HIVTX6SY6XD6!").is_err()); // ! at end
+        assert!(validate_lei("5493007-IVTX6SY6XD66").is_err()); // hyphen
+        assert!(validate_lei("5493007 IVTX6SY6XD66").is_err()); // space
+        assert!(validate_lei("5493007HIVTX6SY6XD6_").is_err()); // underscore
+    }
+
+    // --- normalise_name ---------------------------------------------------
+
+    #[test]
+    fn normalise_strips_corporate_suffixes() {
+        // Legal-name match after suffix normalisation: GLEIF vs OC can disagree
+        // on trailing suffixes while naming the same entity.
+        assert_eq!(normalise_name("Novartis AG"),      normalise_name("NOVARTIS AG"));
+        assert_eq!(normalise_name("Lonza Group AG"),   normalise_name("LONZA GROUP AG"));
+        assert_eq!(normalise_name("Clariant AG"),      normalise_name("CLARIANT"));
+        assert_eq!(normalise_name("Example Ltd."),     normalise_name("EXAMPLE"));
+        assert_eq!(normalise_name("Example GmbH"),     normalise_name("EXAMPLE"));
+    }
+
+    #[test]
+    fn normalise_strips_whitespace_and_punctuation() {
+        // Whitespace, dots, commas — all stripped by the final alphanumeric
+        // filter. Doesn't apply to suffix detection, which is string-exact
+        // against a fixed list.
+        assert_eq!(normalise_name("Example, Inc."),    normalise_name("Example Inc"));
+        assert_eq!(normalise_name("E.x.a.m.p.l.e"),    normalise_name("Example"));
+        // Extra space between tokens survives into the alphanumeric filter
+        // (which strips it) — so these also compare equal:
+        assert_eq!(normalise_name("Novartis   AG"),    normalise_name("Novartis AG"));
+    }
+
+    #[test]
+    fn normalise_is_case_insensitive_and_alphanumeric_only() {
+        // After normalisation the result is uppercase and alphanumeric-only.
+        let norm = normalise_name("Novartis AG");
+        assert!(!norm.is_empty());
+        assert!(norm.chars().all(|c| c.is_ascii_alphanumeric()));
+        assert_eq!(norm, norm.to_uppercase());
+    }
+
+    #[test]
+    fn normalise_empty_or_whitespace_input_is_empty_output() {
+        assert_eq!(normalise_name(""), "");
+        assert_eq!(normalise_name("   "), "");
+        assert_eq!(normalise_name(".,- "), "");
+    }
+}

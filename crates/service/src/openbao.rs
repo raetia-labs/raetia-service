@@ -187,3 +187,39 @@ mod tests {
         assert_eq!(transit_mount(), "transit");
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    #[test]
+    fn key_name_is_deterministic_for_same_uuids() {
+        let t = Uuid::parse_str("01a27a63-4581-738f-aefe-d879343997f0").unwrap();
+        let k = Uuid::parse_str("01a27a63-4625-76ce-9ad5-2cd8f6f7f426").unwrap();
+        let a = key_name(t, k);
+        let b = key_name(t, k);
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn key_name_has_expected_shape() {
+        // Format is load-bearing: the OpenBao policy uses a glob against
+        // `transit/keys/tenant-*` and `transit/sign/tenant-*`. If this
+        // prefix drifts, every tenant sign operation gets denied.
+        let t = Uuid::parse_str("01a27a63-4581-738f-aefe-d879343997f0").unwrap();
+        let k = Uuid::parse_str("01a27a63-4625-76ce-9ad5-2cd8f6f7f426").unwrap();
+        let name = key_name(t, k);
+        assert!(name.starts_with("tenant-"));
+        assert!(name.contains("-key-"));
+        assert!(name.ends_with(&k.to_string()));
+    }
+
+    #[test]
+    fn key_name_differs_across_tenants() {
+        let t1 = Uuid::parse_str("01a27a63-4581-738f-aefe-d879343997f0").unwrap();
+        let t2 = Uuid::parse_str("01a27f67-36b6-7127-9fd2-17069adb45bd").unwrap();
+        let k = Uuid::parse_str("01a27a63-4625-76ce-9ad5-2cd8f6f7f426").unwrap();
+        assert_ne!(key_name(t1, k), key_name(t2, k));
+    }
+}

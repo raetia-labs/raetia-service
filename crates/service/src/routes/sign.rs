@@ -419,3 +419,95 @@ impl From<EventRow> for EventOut {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // --- sha256 ----------------------------------------------------------
+
+    #[test]
+    fn sha256_known_vector() {
+        // sha256("") is a stable, published value — if this drifts the lib
+        // is broken or the concat semantics changed.
+        let hash = sha256(b"", b"");
+        assert_eq!(
+            hex::encode(hash),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
+
+    #[test]
+    fn sha256_concatenates_inputs_in_order() {
+        // sha256(a || b) must differ from sha256(b || a) for non-equal a/b —
+        // critical invariant: swapping prev_hash and canonical_event would
+        // produce a different chain link.
+        let ab = sha256(b"prev", b"next");
+        let ba = sha256(b"next", b"prev");
+        assert_ne!(ab, ba);
+    }
+
+    #[test]
+    fn sha256_output_is_32_bytes() {
+        let hash = sha256(b"anything", b"else");
+        assert_eq!(hash.len(), 32);
+    }
+
+    // --- canonical_event + chain linkage ---------------------------------
+
+    fn sample_event(actor: &'static str) -> EventBody<'static> {
+        // The 'static metadata is a bit of a Rust-lifetime gymnastic, but
+        // all we care about here is that identical inputs produce identical
+        // canonical bytes — the leaking ensures the Value outlives the body.
+        let meta = Box::leak(Box::new(serde_json::json!({"smoke": true})));
+        EventBody {
+            tenant_id: uuid::Uuid::nil(),
+            actor,
+            authority: Some("5493007HIVTX6SY6XD66"),
+            action: "sign",
+            object: "payload",
+            version: 1,
+            time: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+            key_ref: Some("transit/keys/sample"),
+            policy: Some("treasury-authorisation-v1"),
+            result: "ok",
+            metadata: meta,
+        }
+    }
+
+    #[test]
+    fn canonical_event_is_deterministic_for_equal_inputs() {
+        // Same event body in, same bytes out. If this breaks, chain links
+        // computed on two nodes can diverge — a subtle correctness bug that
+        // only shows up under concurrent sign.
+        let a = canonical_event(&sample_event("user:a"));
+        let b = canonical_event(&sample_event("user:a"));
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn canonical_event_differs_for_different_actors() {
+        // Different actor → different bytes → different chain hash.
+        let a = canonical_event(&sample_event("user:a"));
+        let b = canonical_event(&sample_event("user:b"));
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn chain_hash_links_prev_to_current() {
+        // The protocol statement: hash_n = sha256(hash_{n-1} || canonical(event_n)).
+        // We just verify the composition executes; the real tamper-detection
+        // test lives in the smoke script (task #11).
+        let genesis = [0u8; 32];
+        let event_bytes = canonical_event(&sample_event("bootstrap"));
+        let h1 = sha256(&genesis, &event_bytes);
+        let event_bytes2 = canonical_event(&sample_event("ci-smoke"));
+        let h2 = sha256(&h1, &event_bytes2);
+        assert_ne!(h1, h2);
+        // And h2 must change if we tamper with event_bytes2 — this is the
+        // whole point of the chain.
+        let tampered = canonical_event(&sample_event("ci-smoke-ADMIN"));
+        let h2_tamper = sha256(&h1, &tampered);
+        assert_ne!(h2, h2_tamper);
+    }
+}
