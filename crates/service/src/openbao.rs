@@ -173,7 +173,7 @@ mod tests {
     use uuid::Uuid;
 
     #[test]
-    fn key_name_shape() {
+    fn key_name_exact_shape_for_nil_uuids() {
         let t = Uuid::nil();
         let k = Uuid::nil();
         assert_eq!(
@@ -186,12 +186,6 @@ mod tests {
     fn transit_mount_const() {
         assert_eq!(transit_mount(), "transit");
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use uuid::Uuid;
 
     #[test]
     fn key_name_is_deterministic_for_same_uuids() {

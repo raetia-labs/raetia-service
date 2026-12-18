@@ -126,8 +126,8 @@ async fn main() -> anyhow::Result<()> {
         // debugging a stuck upstream like GLEIF or OpenCorporates.
         .layer(RequestBodyLimitLayer::new(cfg.max_body_bytes))
         .layer(TimeoutLayer::with_status_code(
-            Duration::from_secs(cfg.request_timeout_secs),
             axum::http::StatusCode::GATEWAY_TIMEOUT,
+            Duration::from_secs(cfg.request_timeout_secs),
         ))
         .layer(TraceLayer::new_for_http());
 
