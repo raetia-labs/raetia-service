@@ -247,3 +247,207 @@ mod tests {
     // (task #7) — they need a running service + an initialised CA, so we
     // don't synthesise one here.
 }
+
+// ===========================================================================
+// Phase B·E1a Stage 2 — tenant CSR construction.
+//
+// Flow:
+//   1. caller has a tenant's Ed25519 public key (32 raw bytes) and identity
+//      fields (legal_name, country, optional LEI).
+//   2. build_tenant_tbs() produces the DER-encoded CertificationRequestInfo
+//      — the "to-be-signed" part of a PKCS#10 CSR.
+//   3. caller submits those DER bytes to OpenBao transit for signing with
+//      the tenant's private key, which lives in transit and never leaves.
+//   4. assemble_tenant_csr() stitches the TBS + the returned signature
+//      bytes into a full CSR and PEM-encodes it.
+//   5. caller submits the CSR PEM to OpenBao PKI's /pki/sign/tenant-signer
+//      via OpenBao::pki_sign_csr() (in openbao.rs).
+//
+// Why this split: the TBS construction is a pure function we can unit-test
+// cheaply; the external signer (OpenBao transit) is async + fallible and
+// lives in openbao.rs. Keeping them apart makes both easier to test and
+// to swap out (Phase C: HSM-held tenant keys would replace step 3 without
+// touching the CSR building or the OpenBao-PKI submission).
+// ===========================================================================
+
+/// Identity fields that go into the tenant CSR's subject.
+#[derive(Debug, Clone)]
+pub struct TenantCsrIdentity {
+    pub legal_name: String,
+    pub country: String,           // ISO 3166-1 alpha-2
+    pub lei: Option<String>,       // GLEIF LEI (20-char alphanumeric)
+    /// Raw 32-byte Ed25519 public key (the x from the OpenBao transit
+    /// response, base64-decoded by the caller).
+    pub ed25519_public_key: [u8; 32],
+}
+
+/// Build the TBS (CertificationRequestInfo) DER for a tenant CSR. The
+/// caller signs these bytes via OpenBao transit, then calls
+/// assemble_tenant_csr with the signature.
+pub fn build_tenant_tbs(id: &TenantCsrIdentity) -> Result<Vec<u8>> {
+    use der::{asn1::SetOfVec, Encode};
+    use spki::{AlgorithmIdentifierOwned, SubjectPublicKeyInfoOwned};
+    use x509_cert::{
+        attr::{AttributeTypeAndValue, AttributeValue},
+        name::{Name, RdnSequence, RelativeDistinguishedName},
+        request::{CertReqInfo, Version},
+    };
+
+    // Standard X.500 OIDs. We parse via string so a const-oid version
+    // bump that renames its named constants doesn't break the build.
+    let oid_cn: const_oid::ObjectIdentifier = "2.5.4.3".parse()
+        .map_err(|e| anyhow!("CN oid: {e:?}"))?;
+    let oid_o: const_oid::ObjectIdentifier = "2.5.4.10".parse()
+        .map_err(|e| anyhow!("O oid: {e:?}"))?;
+    let oid_c: const_oid::ObjectIdentifier = "2.5.4.6".parse()
+        .map_err(|e| anyhow!("C oid: {e:?}"))?;
+    let oid_org_id: const_oid::ObjectIdentifier = "2.5.4.97".parse()
+        .map_err(|e| anyhow!("organizationIdentifier oid: {e:?}"))?;
+
+    // --- 1. Build the subject Name = SEQUENCE of RDNs --------------------
+    // Each RDN is a SET of AttributeTypeAndValue; we use single-attribute
+    // RDNs, which is the conventional shape.
+    let mut rdns: Vec<RelativeDistinguishedName> = Vec::new();
+
+    let push_rdn = |rdns: &mut Vec<RelativeDistinguishedName>,
+                    oid: const_oid::ObjectIdentifier,
+                    value: &str| -> Result<()> {
+        let v = AttributeValue::new(der::Tag::Utf8String, value.as_bytes())
+            .map_err(|e| anyhow!("rdn value encode: {e}"))?;
+        let atv = AttributeTypeAndValue { oid, value: v };
+        let set: SetOfVec<AttributeTypeAndValue> = SetOfVec::try_from(vec![atv])
+            .map_err(|e| anyhow!("rdn set build: {e}"))?;
+        rdns.push(RelativeDistinguishedName(set));
+        Ok(())
+    };
+
+    // ETSI EN 319 412-1 ordering: CN, O, C, organizationIdentifier.
+    // OpenBao's role template re-orders but encoding order is what gets
+    // signed, so keep it stable.
+    push_rdn(&mut rdns, oid_cn, &id.legal_name)?;
+    push_rdn(&mut rdns, oid_o,  &id.legal_name)?;
+    push_rdn(&mut rdns, oid_c,  &id.country)?;
+    if let Some(lei) = &id.lei {
+        // ETSI EN 319 412-1: organizationIdentifier = "LEIXG-<LEI>"
+        let value = format!("LEIXG-{lei}");
+        push_rdn(&mut rdns, oid_org_id, &value)?;
+    }
+
+    let subject = Name(RdnSequence(rdns));
+
+    // --- 2. Build SubjectPublicKeyInfo for Ed25519 -----------------------
+    let ed25519_oid: const_oid::ObjectIdentifier = "1.3.101.112".parse()
+        .map_err(|e| anyhow!("ed25519 OID parse: {e:?}"))?;
+    let alg = AlgorithmIdentifierOwned {
+        oid: ed25519_oid,
+        parameters: None,
+    };
+    let spki = SubjectPublicKeyInfoOwned {
+        algorithm: alg,
+        subject_public_key: der::asn1::BitString::from_bytes(&id.ed25519_public_key)
+            .map_err(|e| anyhow!("spki bitstring: {e}"))?,
+    };
+
+    // --- 3. Compose CertReqInfo ------------------------------------------
+    let info = CertReqInfo {
+        version: Version::V1,
+        subject,
+        public_key: spki,
+        attributes: Default::default(), // no requested extensions in this slice
+    };
+
+    // --- 4. DER-encode ----------------------------------------------------
+    info.to_der().map_err(|e| anyhow!("CertReqInfo encode: {e}"))
+}
+
+/// Given the DER-encoded CertReqInfo (from `build_tenant_tbs`) and the raw
+/// Ed25519 signature over those bytes (from OpenBao transit/sign), produce
+/// the complete PEM-encoded PKCS#10 CSR for submission to OpenBao PKI.
+pub fn assemble_tenant_csr(tbs_der: &[u8], signature: &[u8]) -> Result<String> {
+    use der::{asn1::BitString, Decode, Encode, EncodePem};
+    use spki::AlgorithmIdentifierOwned;
+    use x509_cert::request::{CertReq, CertReqInfo};
+
+    let info = CertReqInfo::from_der(tbs_der)
+        .map_err(|e| anyhow!("re-decode TBS: {e}"))?;
+
+    let ed25519_oid: const_oid::ObjectIdentifier = "1.3.101.112".parse()
+        .map_err(|e| anyhow!("ed25519 OID parse: {e:?}"))?;
+    let algorithm = AlgorithmIdentifierOwned {
+        oid: ed25519_oid,
+        parameters: None,
+    };
+
+    let sig_bits = BitString::from_bytes(signature)
+        .map_err(|e| anyhow!("signature bitstring: {e}"))?;
+
+    let req = CertReq {
+        info,
+        algorithm,
+        signature: sig_bits,
+    };
+
+    req.to_pem(der::pem::LineEnding::LF)
+        .map_err(|e| anyhow!("CSR PEM encode: {e}"))
+}
+
+#[cfg(test)]
+mod csr_tests {
+    use super::*;
+
+    fn fixture() -> TenantCsrIdentity {
+        // Ed25519 all-zeros is a valid (if useless) public key — fine for
+        // testing DER construction only. Signature verification lives in
+        // OpenBao PKI's /pki/sign endpoint, which we don't exercise here.
+        TenantCsrIdentity {
+            legal_name: "NOVARTIS AG".to_string(),
+            country: "CH".to_string(),
+            lei: Some("5493007HIVTX6SY6XD66".to_string()),
+            ed25519_public_key: [0u8; 32],
+        }
+    }
+
+    #[test]
+    fn build_tenant_tbs_encodes_without_error() {
+        let der = build_tenant_tbs(&fixture()).expect("TBS encode");
+        assert!(!der.is_empty());
+        assert!(der.len() < 512, "unexpectedly large TBS");
+    }
+
+    #[test]
+    fn build_tenant_tbs_is_deterministic_for_same_inputs() {
+        let a = build_tenant_tbs(&fixture()).unwrap();
+        let b = build_tenant_tbs(&fixture()).unwrap();
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn build_tenant_tbs_differs_when_lei_changes() {
+        let mut id = fixture();
+        let a = build_tenant_tbs(&id).unwrap();
+        id.lei = Some("254900OPPU84GM83MG36".to_string()); // GLEIF Foundation
+        let b = build_tenant_tbs(&id).unwrap();
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn assemble_tenant_csr_round_trips_through_pem() {
+        // A valid 64-byte Ed25519 signature shape (we just need bytes here,
+        // not a cryptographically correct signature).
+        let tbs = build_tenant_tbs(&fixture()).unwrap();
+        let fake_sig = [1u8; 64];
+        let pem = assemble_tenant_csr(&tbs, &fake_sig).expect("assemble PEM");
+        assert!(pem.starts_with("-----BEGIN CERTIFICATE REQUEST-----"));
+        assert!(pem.contains("-----END CERTIFICATE REQUEST-----"));
+    }
+
+    #[test]
+    fn tbs_differs_with_and_without_lei() {
+        let mut id = fixture();
+        let with_lei = build_tenant_tbs(&id).unwrap();
+        id.lei = None;
+        let without = build_tenant_tbs(&id).unwrap();
+        assert_ne!(with_lei, without);
+        assert!(without.len() < with_lei.len(), "no-LEI TBS should be shorter");
+    }
+}

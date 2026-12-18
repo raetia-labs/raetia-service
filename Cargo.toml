@@ -40,10 +40,19 @@ dotenvy = "0.15"
 sha2 = "0.10"
 hex = "0.4"
 
-# --- Phase B·E1a: PKI verification side ---
-# Phase B issues certs via OpenBao's native PKI secrets engine (not Rust-
-# side cert generation), so we only need the READ side here. x509-parser
-# parses tenant certs and validates them against our configured trust
-# anchors. Phase B·E3 will add more anchors (GLEIF vLEI root, EU LOTL,
-# …) — this crate is permissive enough to handle any of them.
+# --- Phase B·E1a Stage 1: PKI verification side ---
+# x509-parser parses tenant certs and validates them against our
+# configured trust anchors. Phase B·E3 will add more anchors (GLEIF
+# vLEI root, EU LOTL, …) — permissive enough to handle any of them.
 x509-parser = "0.16"
+
+# --- Phase B·E1a Stage 2: tenant CSR construction ---
+# We build the CertReqInfo (TBS) locally, sign it via OpenBao transit
+# (so the tenant's private key never leaves the vault), then submit the
+# signed CSR to OpenBao PKI's /pki/sign/tenant-signer. x509-cert gives
+# us the ASN.1 types; const-oid lets us name the Ed25519 OID without
+# magic literals.
+x509-cert = { version = "0.2", features = ["std", "pem", "builder"] }
+const-oid = { version = "0.9", features = ["db"] }
+spki = "0.7"
+der   = { version = "0.7", features = ["std", "pem"] }

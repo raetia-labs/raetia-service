@@ -63,3 +63,7 @@ dotenvy = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
 x509-parser = { workspace = true }
+x509-cert = { workspace = true }
+const-oid = { workspace = true }
+spki = { workspace = true }
+der = { workspace = true }

@@ -10,11 +10,17 @@
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use std::time::Duration;
 use vaultrs::api::transit::responses::ReadKeyData;
 use vaultrs::api::transit::KeyType;
 use vaultrs::client::{VaultClient, VaultClientSettingsBuilder};
 
 const TRANSIT_MOUNT: &str = "transit";
+/// OpenBao PKI engine mount path. Must match scripts/openbao-pki-init.sh.
+const PKI_MOUNT: &str = "pki";
+/// Role name configured by scripts/openbao-pki-init.sh. All tenant certs
+/// are issued through this single role.
+const PKI_TENANT_ROLE: &str = "tenant-signer";
 
 #[derive(Debug, thiserror::Error)]
 pub enum OpenBaoError {
@@ -30,6 +36,14 @@ pub enum OpenBaoError {
 
 pub struct OpenBao {
     client: VaultClient,
+    /// Secondary http path used for endpoints vaultrs doesn't expose
+    /// typed helpers for — notably the pki secrets engine's
+    /// POST /pki/sign/<role>. We prefer vaultrs where possible so the
+    /// client's retry/backoff behaviour applies; this is a narrow
+    /// escape hatch.
+    http: reqwest::Client,
+    addr: String,
+    token: String,
 }
 
 impl OpenBao {
@@ -40,7 +54,19 @@ impl OpenBao {
             .build()
             .map_err(|e| OpenBaoError::Client(e.to_string()))?;
         let client = VaultClient::new(settings).map_err(|e| OpenBaoError::Client(e.to_string()))?;
-        Ok(Arc::new(Self { client }))
+
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .user_agent("raetia-service/0.1")
+            .build()
+            .map_err(|e| OpenBaoError::Client(e.to_string()))?;
+
+        Ok(Arc::new(Self {
+            client,
+            http,
+            addr: addr.trim_end_matches('/').to_string(),
+            token: token.to_string(),
+        }))
     }
 
     /// Mount the transit engine at `transit/` if it isn't mounted yet.
@@ -139,6 +165,92 @@ impl OpenBao {
             .ok_or(OpenBaoError::Shape("signature not in vault:vN:... form"))?;
         B64.decode(b64)
             .map_err(|_| OpenBaoError::Shape("signature base64 decode failed"))
+    }
+
+    /// Submit a PEM-encoded PKCS#10 CSR to OpenBao PKI's tenant-signer role,
+    /// which is configured by scripts/openbao-pki-init.sh. OpenBao verifies
+    /// the CSR signature matches the embedded public key, then issues a
+    /// certificate chained to the Raetia Root CA. Returns the cert PEM.
+    ///
+    /// Caller-supplied inputs:
+    ///   * csr_pem   — PEM output of pki::assemble_tenant_csr
+    ///   * common_name — legal_name. Required by the role template
+    ///                   (require_cn=true); we pass it explicitly even
+    ///                   though it is also in the CSR so OpenBao doesn't
+    ///                   have to re-parse the CSR to validate the role.
+    pub async fn pki_sign_csr(
+        &self,
+        csr_pem: &str,
+        common_name: &str,
+    ) -> Result<String, OpenBaoError> {
+        #[derive(Serialize)]
+        struct Req<'a> {
+            csr: &'a str,
+            common_name: &'a str,
+            format: &'static str,
+        }
+        #[derive(Deserialize)]
+        struct Resp {
+            data: RespData,
+        }
+        #[derive(Deserialize)]
+        struct RespData {
+            certificate: String,
+            #[serde(default)]
+            issuing_ca: Option<String>,
+            #[serde(default)]
+            serial_number: Option<String>,
+            #[serde(default)]
+            expiration: Option<i64>,
+        }
+
+        let url = format!(
+            "{}/v1/{}/sign/{}",
+            self.addr, PKI_MOUNT, PKI_TENANT_ROLE
+        );
+        let body = Req {
+            csr: csr_pem,
+            common_name,
+            format: "pem",
+        };
+
+        let resp = self
+            .http
+            .post(&url)
+            .header("X-Vault-Token", &self.token)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| OpenBaoError::Api(format!("pki sign request: {e}")))?;
+
+        let status = resp.status();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| OpenBaoError::Api(format!("pki sign body read: {e}")))?;
+
+        if !status.is_success() {
+            return Err(OpenBaoError::Api(format!(
+                "pki sign {}: {}",
+                status.as_u16(),
+                text
+            )));
+        }
+
+        let parsed: Resp = serde_json::from_str(&text).map_err(|e| {
+            tracing::error!(error = %e, body = %text, "pki sign response parse failed");
+            OpenBaoError::Shape("pki sign response is not JSON with .data.certificate")
+        })?;
+
+        // Trace the expiration so we can spot role-template drift without
+        // waiting for a verifier to see a mid-life cert.
+        tracing::info!(
+            serial = ?parsed.data.serial_number,
+            expires_unix = ?parsed.data.expiration,
+            "tenant cert issued"
+        );
+        let _ = parsed.data.issuing_ca; // fetched separately via /pki/cert/ca
+        Ok(parsed.data.certificate)
     }
 }
 
