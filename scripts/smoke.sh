@@ -134,4 +134,109 @@ echo "$CHAIN" | jq -e '.ok == true' >/dev/null \
 LAST_SEQ=$(echo "$CHAIN" | jq -r '.last_seq // "?"')
 echo "chain intact up to seq=$LAST_SEQ"
 
+# --- 7. sandbox provision + reset -------------------------------------------
+# Covers the demo-site backing endpoints. We pretend to be a basic-auth user
+# via X-Demo-User (normally injected by Caddy). Provision creates a sandbox
+# for us, we sign in it, reset wipes just our events.
+step "7. sandbox: provision → sign → reset → events=0"
+# Use the sentinel LEI so the anchor exists and provision can mirror it.
+# GLEIF Foundation's own LEI — the one the sentinel is already bound to.
+SANDBOX_LEI="254900OPPU84GM83MG36"
+SANDBOX_USER="ci-smoke-$(date -u +%s)"
+
+PROV=$(curl -sf --max-time 15 -X POST "$API/v1/demo/sandbox/provision" \
+  -H "X-Raetia-Key: $SMOKE_WRITE_KEY" \
+  -H "X-Demo-User:  $SANDBOX_USER" \
+  -H "Content-Type: application/json" \
+  -d "$(jq -cn --arg lei "$SANDBOX_LEI" \
+    '{scenarios: [{id:"ci", lei:$lei}]}')" || true)
+
+if ! echo "$PROV" | jq -e '.sandboxes | length == 1' >/dev/null 2>&1; then
+  # Non-fatal if the deployed service doesn't have the demo feature compiled in
+  # (pilot / core-only builds). Skip step 7 cleanly in that case.
+  if echo "$PROV" | jq -e '.error' >/dev/null 2>&1; then
+    MSG=$(echo "$PROV" | jq -r '.error')
+    if [[ "$MSG" == *"not found"* || "$MSG" == *"No route"* ]]; then
+      echo "skipped — service compiled without the \`demo\` feature"
+    else
+      echo "ERROR: sandbox provision failed: $MSG"; echo "$PROV"; exit 1
+    fi
+  else
+    echo "ERROR: sandbox provision returned unexpected shape"; echo "$PROV"; exit 1
+  fi
+else
+  SBX_TENANT=$(echo "$PROV" | jq -r '.sandboxes[0].tenant_id')
+  SBX_KEY=$(echo "$PROV" | jq -r '.sandboxes[0].key_id')
+  echo "  provisioned sandbox tenant=$SBX_TENANT key=$(mask "$SBX_KEY")"
+
+  # Sign in the sandbox so the chain actually grows.
+  SBX_PAYLOAD=$(printf '%s' '{"sandbox_smoke":true}' | base64 -w0 2>/dev/null \
+    || printf '%s' '{"sandbox_smoke":true}' | base64 | tr -d '\n')
+  SBX_SIGN_BODY=$(jq -cn \
+    --arg k "$SBX_KEY" --arg p "$SBX_PAYLOAD" \
+    '{key_id:$k, payload_b64:$p, actor:"ci-sandbox-smoke", policy:"smoke-v1"}')
+  curl -sf --max-time 15 -X POST "$API/v1/sign" \
+    -H "X-Raetia-Key: $SMOKE_WRITE_KEY" \
+    -H "Content-Type: application/json" \
+    -d "$SBX_SIGN_BODY" >/dev/null \
+    || { echo "ERROR: sign in sandbox failed"; exit 1; }
+
+  BEFORE=$(curl -sf --max-time 10 \
+    -H "X-Raetia-Key: $SMOKE_WRITE_KEY" \
+    "$API/v1/events?tenant_id=$SBX_TENANT&limit=500" \
+    | jq 'length')
+  [ "$BEFORE" -ge 1 ] || { echo "ERROR: expected ≥1 event after sign, got $BEFORE"; exit 1; }
+  echo "  events after sign: $BEFORE"
+
+  # Reset wipes just OUR events (not public anchors, not other sandboxes).
+  RESET=$(curl -sf --max-time 10 -X POST "$API/v1/demo/sandbox/reset" \
+    -H "X-Raetia-Key: $SMOKE_WRITE_KEY" \
+    -H "X-Demo-User:  $SANDBOX_USER")
+  CLEARED=$(echo "$RESET" | jq -r '.cleared_events')
+  echo "  reset cleared $CLEARED events"
+
+  AFTER=$(curl -sf --max-time 10 \
+    -H "X-Raetia-Key: $SMOKE_WRITE_KEY" \
+    "$API/v1/events?tenant_id=$SBX_TENANT&limit=500" \
+    | jq 'length')
+  [ "$AFTER" -eq 0 ] || { echo "ERROR: expected 0 events after reset, got $AFTER"; exit 1; }
+  echo "  events after reset: 0 ✓"
+fi
+
+# --- 8. OpenCorporates lookup -----------------------------------------------
+# Only runs if the service is actually configured with an OC key. Novartis
+# at ch/372098 is known-good.
+step "8. POST /v1/tenants via OpenCorporates (ch/372098 → Novartis)"
+OC_DISPLAY="ci-smoke-oc-$(date -u +%s)"
+OC_RESP=$(curl -s --max-time 15 -X POST "$API/v1/tenants" \
+  -H "X-Raetia-Key: $SMOKE_WRITE_KEY" \
+  -H "Content-Type: application/json" \
+  -d "$(jq -cn --arg d "$OC_DISPLAY" \
+    '{display:$d, company_ref:{jurisdiction:"ch", company_number:"372098"}}')")
+
+if echo "$OC_RESP" | jq -e '.opencorporates.name' >/dev/null 2>&1; then
+  OC_NAME=$(echo "$OC_RESP" | jq -r '.opencorporates.name')
+  OC_TENANT=$(echo "$OC_RESP" | jq -r '.tenant_id')
+  echo "  OC bound: $OC_NAME (tenant=$OC_TENANT)"
+  # Clean up the test tenant via DELETE is not exposed yet, so leave it;
+  # Phase B·O DELETE /v1/tenant lands later. The display prefix 'ci-smoke-oc-'
+  # makes these easy to grep + bulk-delete via psql if they accumulate.
+elif echo "$OC_RESP" | jq -e '.error' >/dev/null 2>&1; then
+  OC_ERR=$(echo "$OC_RESP" | jq -r '.error')
+  if [[ "$OC_ERR" == *"already exists"* ]]; then
+    # A prior run left a tenant for this LEI → the OC path already proven;
+    # a DELETE /v1/tenant endpoint lands in Phase B·O so we can clean up.
+    echo "  OC path previously proven — tenant for ch/372098 already exists"
+  elif [[ "$OC_ERR" == *"api_token"* || "$OC_ERR" == *"OpenCorporates"* || "$OC_ERR" == *"not found"* ]]; then
+    echo "skipped — OpenCorporates not usable: $OC_ERR"
+  else
+    echo "ERROR: unexpected tenant creation error: $OC_ERR"
+    exit 1
+  fi
+else
+  echo "ERROR: /v1/tenants returned unexpected shape"
+  echo "$OC_RESP"
+  exit 1
+fi
+
 printf '\n✓ smoke passed\n'
