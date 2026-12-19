@@ -1,0 +1,1025 @@
+# Build log — Raetia Phase A → Phase B·E1a
+
+> Chronological record of what shipped, roughly session by session.
+> Each entry carries three layers:
+> **What** we built, **how** we built it (commands + git), and
+> **lessons** / gotchas worth not forgetting. The goal is: a person
+> handed the repo six months from now can see the moves we made and
+> reproduce them.
+
+Repos involved throughout:
+
+```
+~/Documents/Claude/Projects/GLIEF-ADFINIS/
+├── raetia-service/        # Rust workspace, service + raetiactl + common
+└── raetia-deploy/         # docker-compose, Caddy, bootstrap scripts, demo-site
+```
+
+VPS layout (hostname `ov-13292c`, IP `200.234.77.205`):
+
+```
+/opt/raetia-deploy/        # a git clone of raetia-deploy, updated by deploy.yml
+├── compose/docker-compose.yml
+├── .env                   # per-host secrets, NEVER in git
+├── caddy/…                # mounted into caddy container
+├── data/…                 # persistent data (DB, OpenBao raft, PKI, caddy certs)
+└── demo-site/             # mounted into caddy as /srv/demo-site
+```
+
+---
+
+## Context (what we're building)
+
+Raetia is a Swiss trust-infrastructure platform. Core primitive: a
+cryptographically signed, legal-entity-bound business document
+(invoice, GMP batch cert, custody record, reinsurance settlement)
+that any counterparty can verify independently using only the signer's
+public key, with no call back to Raetia.
+
+Phase A = PoC. Phase B = pilot-ready + eIDAS 2 alignment.
+
+---
+
+## Phase A — service PoC
+
+### Stage A.0 — scaffold
+
+**What:** Rust workspace with three crates, Postgres schema, OpenBao
+custody, Caddy ingress.
+
+**How:**
+
+```bash
+cargo new --lib crates/common --name raetia-common
+cargo new --bin crates/service --name raetia-service
+cargo new --bin crates/cli --name raetiactl
+# then hand-write the workspace Cargo.toml + the service's axum scaffold
+```
+
+VPS first-boot bootstrap:
+
+```bash
+# fresh Ubuntu 24.04 VPS; raetia-deploy/bootstrap/00_system.sh handles
+# apt + docker + firewall + raetia user + /opt/raetia-deploy clone
+ssh root@200.234.77.205
+curl -fsSL https://raw.githubusercontent.com/raetia-labs/raetia-deploy/main/bootstrap/00_system.sh | bash
+```
+
+OpenBao one-time init (as root inside the container):
+
+```bash
+cd /opt/raetia-deploy
+docker compose -f compose/docker-compose.yml --env-file .env exec openbao \
+  bao operator init -key-shares=5 -key-threshold=3
+# ⇒ prints 5 unseal keys + root token. These were saved to the password
+#   manager in SEPARATE entries, each in a different vault folder.
+```
+
+Unseal after every container restart (3 of 5 shares):
+
+```bash
+docker compose -f compose/docker-compose.yml --env-file .env exec openbao bao operator unseal  # share 1
+docker compose -f compose/docker-compose.yml --env-file .env exec openbao bao operator unseal  # share 2
+docker compose -f compose/docker-compose.yml --env-file .env exec openbao bao operator unseal  # share 3
+```
+
+Scoped service token (policy restricts to `transit/*/tenant-*`):
+
+```bash
+# log in as root
+docker compose … exec openbao bao login -no-print
+# apply the service policy
+docker compose … exec -T openbao bao policy write raetia-service - < scripts/openbao-service-policy.hcl
+# mint a 72h periodic token
+docker compose … exec openbao bao token create -policy=raetia-service -period=72h -display-name=raetia-service
+# → copy the token value into /opt/raetia-deploy/.env as OPENBAO_TOKEN
+```
+
+**Lesson:** never leak the token prefix beyond the first 4 chars in any
+log line, and NEVER paste the token value into chat / PRs / commit
+messages. See the incident in §"Token leak recovery drill" below.
+
+---
+
+### Stage A.1 — tenants + GLEIF binding
+
+**What:** `POST /v1/tenants` with live GLEIF validation.
+
+**How:** migration 0001 ships `tenants`, `keys`, `events`, `delegations`
+tables. Smoke-tested against Novartis's real LEI `5493007HIVTX6SY6XD66`:
+
+```bash
+curl -s -X POST https://api.raetia.swiss/v1/tenants \
+  -H "X-Raetia-Key: $RAETIA_WRITE_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"display":"Novartis Pilot","lei":"5493007HIVTX6SY6XD66"}'
+```
+
+GLEIF returned `registration_status: ISSUED`, service persisted with
+`legal_name: "NOVARTIS AG"`.
+
+**Git:** `feat(tenants): create with GLEIF live validation`.
+
+---
+
+### Stage A.2 — keys + signing
+
+**What:** Ed25519 keys in OpenBao transit, hash-chained events.
+
+**How:** `POST /v1/keys` calls `openbao.create_ed25519(tenant-<uuid>-key-<uuid>)`;
+`POST /v1/sign` signs via transit then INSERTs an event with
+`hash = sha256(prev_hash || canonical_json(event_body))`.
+
+End-to-end smoke:
+
+```bash
+# 1. Create a key under a known tenant
+curl -s -X POST https://api.raetia.swiss/v1/keys \
+  -H "X-Raetia-Key: $RAETIA_WRITE_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"tenant_id":"<tenant-uuid>"}'
+
+# 2. Sign
+echo -n '{"invoice":"INV-001","amount_chf":12500}' | base64 -w0  # payload
+curl -s -X POST https://api.raetia.swiss/v1/sign \
+  -H "X-Raetia-Key: $RAETIA_WRITE_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"key_id":"<key-uuid>","payload_b64":"<b64>","actor":"user:treasury"}'
+
+# 3. Counterparty replays verify offline (no API key!)
+curl -s -X POST https://api.raetia.swiss/v1/verify-signature \
+  -H "Content-Type: application/json" \
+  -d '{"key_id":"<key-uuid>","payload_b64":"<b64>","signature_b64":"<sig>"}'
+```
+
+**Git:** `feat(keys): Ed25519 under OpenBao transit`, `feat(sign):
+hash-chained provenance events`, `feat(verify-signature): unauth
+counterparty endpoint`.
+
+---
+
+### Stage A.3 — raetiactl CLI
+
+**What:** thin HTTP wrapper covering every endpoint with table + JSON
+output.
+
+**How:** clap-derive command tree, reqwest for HTTP, comfy-table for
+rendering. Config at `~/.raetiactl/config.toml`:
+
+```bash
+# install locally
+cargo build --release -p raetiactl
+sudo cp target/release/raetiactl /usr/local/bin/
+
+# configure
+raetiactl config init --url https://api.raetia.swiss --write-key "$RAETIA_WRITE_KEY"
+raetiactl config show   # write key masked in output
+
+# full demo flow
+raetiactl health
+raetiactl lei lookup 5493007HIVTX6SY6XD66
+raetiactl tenant create --display "Novartis Pilot" --lei 5493007HIVTX6SY6XD66
+raetiactl key create --tenant <tenant-id>
+echo '{"invoice":"INV-001"}' > invoice.json
+raetiactl sign --key <key-id> --payload-file invoice.json \
+  --actor user:chandra --policy treasury-v1 --sig-out invoice.sig
+raetiactl verify --key <key-id> --payload-file invoice.json --sig-file invoice.sig
+raetiactl events verify-chain --tenant <tenant-id>
+```
+
+**Git:** `feat(cli): add raetiactl`.
+
+---
+
+### Stage A.4 — CI/CD + supply-chain hardening
+
+**What:** eight-job GitHub Actions pipeline on `main` push: check →
+audit → image → scan + sign → deploy → smoke → cli-smoke. Rollback job
+gated on smoke failure. All container images are keyless-signed with
+Sigstore cosign and logged to the Rekor transparency log; the VPS
+cosign-verifies before `docker up`.
+
+**How:**
+
+- `.github/workflows/ci.yml` on `raetia-service`:
+
+  ```
+  check     — cargo check + test (×2: without and with the `demo` feature)
+  audit     — cargo-audit with documented ignore list in SECURITY-ADVISORIES.md
+  image     — BuildKit, GHA cache, push to ghcr.io/raetia-labs/raetia-service:latest
+  scan      — Trivy fails on CRITICAL/HIGH not in .trivyignore
+  sign      — cosign keyless via GitHub OIDC, Rekor-logged
+  deploy    — appleboy/ssh-action; the inline script:
+                docker image rm --force ghcr.io/raetia-labs/raetia-service:latest 2>/dev/null || true
+                docker compose pull --policy always
+                cosign verify ghcr.io/raetia-labs/raetia-service:latest \
+                  --certificate-identity-regexp "^https://github.com/raetia-labs/raetia-service" \
+                  --certificate-oidc-issuer https://token.actions.githubusercontent.com  # HARD-FAIL
+                docker compose up -d --force-recreate service
+                docker compose up -d --remove-orphans
+  smoke     — scripts/smoke.sh runs 6 HTTP checks from the GHA runner
+  cli-smoke — builds raetiactl in CI, read-only subset vs sentinel
+  rollback  — only runs on smoke failure; retags previous digest, up -d service
+  ```
+
+- Sentinel tenant for the smoke test (one-time on laptop):
+
+  ```bash
+  cd ~/Documents/Claude/Projects/GLIEF-ADFINIS/raetia-service
+  SMOKE_SENTINEL_LEI=254900OPPU84GM83MG36 \
+  SMOKE_SENTINEL_DISPLAY=ci-smoke-sentinel \
+    bash scripts/smoke-bootstrap.sh
+  # → prints tenant_id + key_id. These go into GitHub repo secrets:
+  #     SMOKE_TENANT_ID, SMOKE_KEY_ID, SMOKE_WRITE_KEY
+  ```
+
+- cosign v2.4.1 on the VPS (installed by `bootstrap/00_system.sh`):
+
+  ```bash
+  curl -fsSL "https://github.com/sigstore/cosign/releases/download/v2.4.1/cosign-linux-amd64" \
+    -o /usr/local/bin/cosign
+  chmod +x /usr/local/bin/cosign
+  cosign version
+  ```
+
+**Git:** `ci: build + scan + cosign-sign + deploy + smoke`, `ci: cosign
+verify hard-fail on VPS before docker up`, `ci(smoke): six end-to-end
+checks via scripts/smoke.sh`.
+
+**Lesson:** smoke-test failures that caused a rollback were almost
+always due to env-var drift inside the compose container (see "stale
+env trap" in §"Ops recovery drills").
+
+---
+
+### Stage A.5 — Dependabot discipline
+
+**What:** weekly PRs on Monday 06:00 Europe/Zurich for cargo + github-
+actions + docker + docker-compose.
+
+**How:** `.github/dependabot.yml` in both repos. Example PR triage:
+
+```bash
+# merge the safe stuff
+gh pr merge <PR> --squash   # actions/*, docker/*
+
+# defer the Rust major bumps (keep reopening weekly):
+gh pr comment <PR> --body "defer: post-demo"
+gh pr close <PR>
+```
+
+Postgres, OpenBao and Caddy have major-version bumps explicitly
+ignored in `raetia-deploy/.github/dependabot.yml` — those are
+planned maintenance operations, not weekly PRs (seriously, a Postgres
+16 → 19 bump would break the data directory).
+
+**Git:** `ci(dependabot): weekly cadence, Europe/Zurich`, `ci(dependabot):
+ignore major bumps for postgres, openbao, caddy`.
+
+---
+
+## Phase B — pilot-ready + eIDAS alignment
+
+### Session · Sandbox tenants (task #1)
+
+**What:** every basic-auth viewer on the demo gets their own
+isolated sandbox tenants per scenario, so concurrent viewers don't
+see each other's sign events.
+
+**How:**
+
+1. Migration `0002_sandbox_and_legal_name.sql`:
+
+   ```sql
+   ALTER TABLE tenants
+       ADD COLUMN is_sandbox     BOOLEAN NOT NULL DEFAULT FALSE,
+       ADD COLUMN sandbox_owner  TEXT,
+       ADD COLUMN legal_name     TEXT NOT NULL DEFAULT '';
+   ALTER TABLE tenants ADD CONSTRAINT tenants_sandbox_owner_consistency
+       CHECK ((is_sandbox = TRUE AND sandbox_owner IS NOT NULL)
+           OR (is_sandbox = FALSE AND sandbox_owner IS NULL));
+   CREATE UNIQUE INDEX uq_tenants_vlei_real  ON tenants (v_lei)
+       WHERE v_lei IS NOT NULL AND is_sandbox = FALSE;
+   CREATE UNIQUE INDEX uq_tenants_sandbox_owner_vlei ON tenants (sandbox_owner, v_lei)
+       WHERE is_sandbox = TRUE AND v_lei IS NOT NULL;
+   ```
+
+2. New routes `routes/demo.rs` gated by `#[cfg(feature = "demo")]`.
+3. Caddy: multi-user `basic_auth`; `request_header -X-Demo-User`
+   strips any client-supplied header; `header_up X-Demo-User
+   {http.auth.user.id}` injects the authenticated principal upstream.
+
+Deploy steps on the VPS (same pattern we use everywhere):
+
+```bash
+# on the VPS
+ssh raetia@ov-13292c
+cd /opt/raetia-deploy
+git stash push caddy/sites.d/demo.raetia.swiss.caddy -m "vps bcrypt hash"
+git pull origin main
+git stash pop
+# (resolve merge: keep the new multi-user block + your bcrypt hash)
+docker compose -f compose/docker-compose.yml --env-file .env exec caddy caddy validate --config /etc/caddy/Caddyfile
+docker compose -f compose/docker-compose.yml --env-file .env exec caddy caddy reload --config /etc/caddy/Caddyfile
+```
+
+**Git:** `feat(sandbox): per-user sandbox tenants (feature-gated)`,
+`feat(demo): per-user sandbox tenants + reset + public-anchor viewer`.
+
+**Lesson:** the Caddyfile holds per-host secret (the bcrypt hash of
+each basic-auth user). Git stash / pull / pop dance is the recurring
+workaround. Phase B · O will move the hash into an env var so the
+dance stops.
+
+---
+
+### Session · API-call inspector (task #4)
+
+**What:** right-side slide-out drawer, toggles with `?` or the `</>
+API` button in the top bar. Every `api()` call auto-logs with
+pretty-printed request + response bodies and (for sign / verify /
+chain endpoints) a chip row of cryptographic highlights.
+
+**How:** pure frontend; wraps the existing `api()` helper, no backend
+change. Local persistence via `sessionStorage`. The single
+`index.html` is served out of `/srv/demo-site` inside the Caddy
+container, mount-sourced from the repo-committed `demo-site/`.
+
+Push (raetia-deploy repo):
+
+```bash
+cd ~/Documents/Claude/Projects/GLIEF-ADFINIS/raetia-deploy
+git add demo-site/index.html
+git commit -m "feat(demo): toggleable API-call inspector sidebar"
+git push origin main
+# deploy.yml auto-pulls on VPS within ~15s. No reload needed for
+# demo-site/ changes — Caddy file_server reads live from disk.
+# Hard-refresh the browser to blow the HTML cache.
+```
+
+**Git:** `feat(demo): toggleable API-call inspector sidebar`,
+`feat(demo): inspector highlights + always-visible payloads`.
+
+---
+
+### Session · 4 scenarios + GLEIF + counterparty modal
+
+**What:** four demo scenarios (treasury payment, GMP batch release,
+supply-chain custody, insurance claim), GLEIF modal with real LEI
+records, counterparty-receiver modal walking through a 4-step
+verification.
+
+**How:**
+
+1. Pre-provisioned four demo tenants on the live API with real LEIs
+   (fetched from `api.gleif.org`):
+   ```bash
+   # bootstrap script on the laptop
+   export RAETIA_URL=https://api.raetia.swiss
+   export RAETIA_WRITE_KEY='<from password manager>'
+   bash raetia-deploy/bootstrap/demo-bootstrap.sh
+   bash raetia-deploy/bootstrap/demo-seed-chain.sh  # ~15 historical events
+   ```
+
+2. `demo-site/index.html` discovers tenants by LEI (stable) rather
+   than display name, so a bootstrap reusing an existing tenant with
+   a different display still works.
+
+**Git:** `feat(demo): demo.raetia.swiss — 4 scenarios, GLEIF modal,
+counterparty-verification modal, seeded provenance`.
+
+**Lesson:** the `AuthorityDisagreement` error on tenant create is a
+gift — it caught a case where OC's "Zurich Insurance Group AG"
+differed from GLEIF's `ZURICH INSURANCE GROUP AG` by punctuation. The
+`normalise_name()` helper now strips common corporate suffixes +
+whitespace + punctuation + uppercases, and the match passes.
+
+---
+
+### Session · PKI Stage 1 — verification side (task #2)
+
+**What:** a verification-only PKI module. Loads the Raetia Root CA
+from disk, exposes `TrustAnchors` registry + `verify_tenant_cert()`.
+Nothing issues certs yet.
+
+**How:**
+
+1. One-time CA bootstrap on the VPS:
+   ```bash
+   # first ran manually; ca-init.sh was committed later as the
+   # canonical path. Uses openssl, no Rust deps.
+   sudo mkdir -p /opt/raetia-deploy/data/pki
+   sudo chmod 0750 /opt/raetia-deploy/data/pki
+   sudo openssl genpkey -algorithm ed25519 \
+     -out /opt/raetia-deploy/data/pki/raetia-ca-root.key.pem
+   sudo chmod 0400 /opt/raetia-deploy/data/pki/raetia-ca-root.key.pem
+   sudo openssl req -x509 -new \
+     -key /opt/raetia-deploy/data/pki/raetia-ca-root.key.pem \
+     -out /opt/raetia-deploy/data/pki/raetia-ca-root.pem \
+     -days 3650 \
+     -subj "/C=CH/O=Raetia Labs AG/CN=Raetia Root CA" \
+     -addext "basicConstraints=critical,CA:TRUE,pathlen:1" \
+     -addext "keyUsage=critical,keyCertSign,cRLSign" \
+     -addext "subjectKeyIdentifier=hash"
+   sudo chmod 0644 /opt/raetia-deploy/data/pki/raetia-ca-root.pem
+   ```
+
+2. Back up the CA private key off the VPS:
+   ```bash
+   # on the VPS
+   sudo cp /opt/raetia-deploy/data/pki/raetia-ca-root.key.pem \
+           ~/raetia-ca-root.key.pem.backup
+   sudo chown raetia:raetia ~/raetia-ca-root.*.backup
+   chmod 0400 ~/raetia-ca-root.key.pem.backup
+
+   # on the Mac
+   scp -i Chandra-MacBookAir raetia@200.234.77.205:~/raetia-ca-root.*.backup .
+   # → store raetia-ca-root.key.pem.backup into the password manager as a
+   #   Secure Note, labelled "Raetia Root CA private key · DO NOT ROTATE"
+
+   # on the Mac — shred the local copy
+   rm raetia-ca-root.key.pem.backup
+
+   # on the VPS — shred the backup
+   shred -u ~/raetia-ca-root.key.pem.backup
+   rm -f ~/raetia-ca-root.pem.backup
+   ```
+
+3. Migration `0003_tenant_pki.sql` adds nullable `cert_der`,
+   `cert_pem`, `cert_serial_hex`, `cert_not_before`, `cert_not_after`,
+   `cert_issuer_kind` columns to `keys`, with a soft `CHECK` on the
+   issuer kind.
+
+4. `crates/service/src/pki.rs` — load the CA at startup, parse via
+   `x509-parser`, expose `fingerprint_sha256()` with colon-separated
+   uppercase hex, pluggable `TrustAnchors` registry.
+
+Current fingerprint:
+```
+SHA-256: E5:EC:14:29:7C:6E:8F:1B:E5:13:F8:C5:9A:C3:EC:23:5F:F1:E5:4F:25:9F:1F:14:94:72:5F:EB:B8:7B:95:88
+```
+
+**Git:** `feat(pki): Phase B·E1a Stage 1 — trust anchor + cert
+verification`, `feat(ops): Raetia Root CA bootstrap script`.
+
+---
+
+### Session · ops recovery drills (unplanned — but worth logging)
+
+Two production incidents hit during Phase B. Both now have fixes
+checked in so they can't recur.
+
+#### Incident 1 · Stale `:latest` image cached locally on the VPS
+
+Symptom: `docker compose -f compose/docker-compose.yml --env-file .env
+logs --tail=100 service` showed a restart loop with:
+
+```
+Error: migration 2 was previously applied but is missing in the resolved migrations
+```
+
+Diagnosis: the running container had the image from *before* migration
+0002 was added. `docker compose pull` had silently reused the locally
+cached image tag without hitting ghcr.io.
+
+Recovery:
+```bash
+# on the VPS
+docker pull ghcr.io/raetia-labs/raetia-service:latest
+docker inspect ghcr.io/raetia-labs/raetia-service:latest --format='{{.Id}}'
+# → different sha; the cached :latest was stale.
+
+cd /opt/raetia-deploy
+docker compose -f compose/docker-compose.yml --env-file .env up -d --force-recreate service
+```
+
+Permanent fix pushed to `raetia-deploy/.github/workflows/deploy.yml`:
+
+```
+docker image rm --force ghcr.io/raetia-labs/raetia-service:latest 2>/dev/null || true
+docker compose pull --policy always
+```
+
+**Git:** `fix(deploy): force fresh image pull, prevent stale :latest cache drift`.
+
+#### Incident 2 · Stale env in long-running container
+
+Symptom: `OPENBAO_TOKEN` rotated in `.env`; service came back up but
+kept getting 403 Permission Denied on `transit/sign/tenant-*`. Service's
+in-container env still had the OLD token because `docker compose
+restart` reuses the existing container's resolved env block.
+
+Diagnosis:
+```bash
+docker inspect $(docker compose -f compose/docker-compose.yml --env-file .env ps -q service) \
+  --format '{{range .Config.Env}}{{println .}}{{end}}' | grep -i openbao
+# → prints the old token prefix
+```
+
+Recovery:
+```bash
+docker compose -f compose/docker-compose.yml --env-file .env rm -sf service
+docker compose -f compose/docker-compose.yml --env-file .env up -d service
+# force-recreated → fresh env from .env
+```
+
+Permanent fix in `deploy.yml` — scoped `--force-recreate service` on
+every deploy:
+
+```
+docker compose -f compose/docker-compose.yml --env-file .env up -d --remove-orphans --force-recreate service
+docker compose -f compose/docker-compose.yml --env-file .env up -d --remove-orphans
+```
+
+**Git:** `fix(deploy): force-recreate service on env change`.
+
+#### Incident 3 · Token leak recovery drill
+
+While mint-ing a replacement token, the full token value was pasted
+into chat as part of a diagnostic output block. Standard response:
+
+```bash
+# on the VPS — revoke by accessor (token value never typed again)
+docker compose … exec openbao bao token revoke -accessor <accessor-from-same-output>
+
+# mint a replacement, ONLY look at the new token value in the terminal,
+# do not paste it anywhere
+docker compose … exec openbao bao token create -policy=raetia-service -period=72h -display-name=raetia-service
+
+# write the new token to .env on VPS (nano / vi, do not echo)
+nano /opt/raetia-deploy/.env
+
+# force-recreate the service so it picks up the new env
+cd /opt/raetia-deploy
+docker compose -f compose/docker-compose.yml --env-file .env rm -sf service
+docker compose -f compose/docker-compose.yml --env-file .env up -d service
+
+# sanity — the fresh container has the new token
+docker inspect $(docker compose … ps -q service) \
+  --format '{{range .Config.Env}}{{println .}}{{end}}' | grep -i openbao
+```
+
+**Lesson:** always `bao token lookup -accessor <accessor>` instead of
+`bao token lookup <token>` when diagnosing. The accessor is safe to
+share; the token value is not.
+
+---
+
+### Session · OpenCorporates integration
+
+**What:** OC approved the FIWARE Foundation API key. Wired the dormant
+OC path so SMEs without an LEI can also onboard.
+
+**How:**
+
+1. Paste the OC token into `.env` on the VPS (NOT the placeholder):
+   ```bash
+   # on the VPS
+   nano /opt/raetia-deploy/.env
+   # set OPENCORPORATES_API_KEY=xxx-real-token-xxx
+   ```
+
+2. OC is slow — bump the global request timeout so we don't 408 the
+   tenant create:
+   ```bash
+   echo "REQUEST_TIMEOUT_SECS=30" >> /opt/raetia-deploy/.env
+   ```
+
+3. Force-recreate service to pick up new env (don't `restart`):
+   ```bash
+   cd /opt/raetia-deploy
+   docker compose -f compose/docker-compose.yml --env-file .env up -d --force-recreate service
+   ```
+
+4. Test — Novartis AG lives at `ch/372098` in OC (not the CHE UID):
+   ```bash
+   curl -s -w '\nHTTP %{http_code}\n' -X POST https://api.raetia.swiss/v1/tenants \
+     -H "X-Raetia-Key: $RAETIA_WRITE_KEY" \
+     -H "Content-Type: application/json" \
+     -d '{
+       "display":"OC-smoke-test",
+       "company_ref":{"jurisdiction":"ch","company_number":"372098"}
+     }'
+   # → 201 with opencorporates block populated, p_lei=plei:ch:372098
+   ```
+
+5. Clean up the smoke tenant:
+   ```bash
+   # inside postgres container
+   set -a
+   . <(grep -E '^(POSTGRES_USER|POSTGRES_DB)=' /opt/raetia-deploy/.env)
+   set +a
+   docker compose … exec postgres \
+     psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
+     -c "DELETE FROM tenants WHERE display = 'OC-smoke-test';"
+   ```
+
+6. Add `OPENCORPORATES_API_KEY` to GitHub org secrets so future CI
+   runs that exercise OC don't need VPS access.
+
+**Git:** nothing on the service repo (plumbing already coded, this
+session was just env + ops).
+
+**Lesson:** OC's jurisdiction codes and company numbers are not the
+same as Swiss federal UIDs. Novartis's CHE number is
+`CHE-104.952.129`, but on OC it is `ch/372098`. Always search OC first.
+
+---
+
+### Session · test discipline
+
+**What:** three layers of testing on top of the existing live-service
+smoke.
+
+**How:**
+
+1. Unit tests — `cargo test --workspace`, both with and without the
+   `demo` feature:
+   - `routes/tenants::validate_lei` + `normalise_name`
+   - `routes/demo::demo_user` (XSS-ish, overlong, slashes)
+   - `routes/sign::sha256` + `canonical_event` + chain-link invariant
+   - `openbao::key_name` (deterministic + OpenBao-policy-glob prefix)
+
+   Wired into CI as a second `test` step gated on the `demo` feature so
+   both build flavors are exercised.
+
+2. Smoke tier-1 (`scripts/smoke.sh`) grew steps 7 and 8:
+   - sandbox provision → sign → reset → events=0 (graceful skip on
+     core-only builds without `demo` feature)
+   - OC path with `company_ref=ch/372098` (tolerant of "already
+     exists" on re-run)
+
+3. Smoke tier-2 (`scripts/db-tamper-smoke.sh` + new CI job `db-tamper-
+   smoke`):
+   - SSHes to the VPS
+   - picks a non-bootstrap event for the sentinel tenant
+   - captures the original `actor` value
+   - `trap restore_row EXIT` registers the rollback BEFORE tampering
+   - UPDATE flips the `actor` column to a marker
+   - calls `GET /v1/verify?tenant_id=…`
+   - asserts `ok=false` + `first_bad_seq == tampered_seq`
+   - explicit restore + re-verify → asserts `ok=true` again
+
+   Verify locally before pushing:
+   ```bash
+   # pretend-run from the laptop against the VPS
+   SMOKE_URL=https://api.raetia.swiss \
+   SMOKE_WRITE_KEY="$RAETIA_WRITE_KEY" \
+   SMOKE_TENANT_ID='<sentinel-uuid>' \
+   SMOKE_KEY_ID='<sentinel-key-uuid>' \
+     bash scripts/smoke.sh
+   ```
+
+4. Demo smoke (`scripts/demo-smoke.sh` + new CI job `demo-smoke`):
+   - `GET /` without credentials → expect 401
+   - `GET /` with credentials → expect 200 and CSP + X-Robots-Tag +
+     HSTS + X-Frame-Options headers present
+   - `GET /demo-api/health` with credentials → expect 200 proxied
+     through
+   - `POST /demo-api/v1/demo/sandbox/provision` with credentials →
+     expect a sandbox back, and `.user` equal to the basic-auth
+     principal (proves Caddy's `X-Demo-User` injection is intact)
+
+   Needs a dedicated CI basic-auth user. Prep steps:
+   ```bash
+   # on your Mac
+   docker run --rm caddy:2-alpine caddy hash-password --plaintext 'LONG-RANDOM-CI-PASSWORD'
+   # → copy the $2a$14$… bcrypt hash
+
+   # on the VPS — add to the basic_auth { } block
+   nano /opt/raetia-deploy/caddy/sites.d/demo.raetia.swiss.caddy
+   # append:  ci-smoke $2a$14$…
+
+   docker compose -f compose/docker-compose.yml --env-file .env exec caddy caddy reload --config /etc/caddy/Caddyfile
+
+   # on GitHub — raetia-service repo → Settings → Secrets → Actions
+   #   DEMO_BASIC_AUTH_USER = ci-smoke
+   #   DEMO_BASIC_AUTH_PASS = the plaintext password
+   ```
+
+**Git:** `test: unit tests for pure helpers (tenants, demo, sign,
+openbao)`, `test(smoke): sandbox flow + OC lookup — tier-1 http-only`,
+`test(smoke): tier-2 db-tamper detection on VPS`, `test(demo-smoke):
+tier-A HTTP smoke of demo.raetia.swiss`.
+
+---
+
+### Session · PKI Stage 2A — OpenBao PKI engine import
+
+**What:** enable OpenBao's PKI secrets engine, import our existing
+Raetia Root CA (fingerprint preserved), write a `tenant-signer` role.
+
+**How:**
+
+1. Script `raetia-deploy/scripts/openbao-pki-init.sh` + updated
+   `openbao-service-policy.hcl`:
+
+   ```bash
+   # on the Mac
+   cd ~/Documents/Claude/Projects/GLIEF-ADFINIS/raetia-deploy
+   git add scripts/openbao-pki-init.sh scripts/openbao-service-policy.hcl
+   git commit -m "feat(ops): Phase B·E1a Stage 2 — OpenBao PKI engine bootstrap"
+   git push origin main
+
+   # on the VPS (deploy workflow has pulled by now)
+   ssh raetia@ov-13292c
+   cd /opt/raetia-deploy
+
+   # 1. log in as root
+   docker compose -f compose/docker-compose.yml --env-file .env exec openbao bao login -no-print
+
+   # 2. apply the updated service policy (adds pki capabilities)
+   docker compose -f compose/docker-compose.yml --env-file .env exec -T openbao \
+     bao policy write raetia-service - < scripts/openbao-service-policy.hcl
+
+   # 3. run the PKI init — needs sudo because the CA key is 0400 root
+   sudo bash scripts/openbao-pki-init.sh
+
+   # 4. sanity check: imported CA fingerprint == on-disk fingerprint
+   docker compose … exec openbao bao read -field=certificate pki/cert/ca \
+     | openssl x509 -noout -fingerprint -sha256
+
+   # 5. sanity check: role exists
+   docker compose … exec openbao bao list pki/roles
+   # → tenant-signer
+   ```
+
+2. The imported CA cert preserves the fingerprint we gave pilots:
+   `E5:EC:14:29:7C:6E:8F:1B:E5:13:F8:C5:9A:C3:EC:23:5F:F1:E5:4F:25:9F:1F:14:94:72:5F:EB:B8:7B:95:88`.
+
+**Git:** `feat(ops): Phase B·E1a Stage 2 — OpenBao PKI engine bootstrap`.
+
+**Lesson:** the service's policy needs `pki/sign/tenant-signer` +
+`pki/cert/ca` + `pki/ca/pem` capabilities. Add them BEFORE the Rust
+side starts calling these endpoints, so you can ship Stage 2B without
+a policy swap mid-deploy.
+
+---
+
+### Session · PKI Stage 2B — Rust CSR primitives
+
+**What:** build + sign a PKCS#10 CSR in Rust using the tenant's
+Ed25519 private key that lives in OpenBao transit. Submit the signed
+CSR to OpenBao PKI's `/pki/sign/tenant-signer` for the Raetia Root CA
+to sign. Return the cert PEM.
+
+**How:**
+
+1. New workspace deps:
+   ```toml
+   x509-cert = { version = "0.2", features = ["std", "pem", "builder"] }
+   const-oid = { version = "0.9", features = ["db"] }
+   spki      = "0.7"
+   der       = { version = "0.7", features = ["std", "pem"] }
+   ```
+
+2. New functions in `crates/service/src/pki.rs`:
+   - `build_tenant_tbs(identity) → Vec<u8>` constructs the
+     `CertificationRequestInfo` DER. Subject follows ETSI EN 319 412-1:
+     `CN=<legal_name>, O=<legal_name>, C=<country>,
+      organizationIdentifier=LEIXG-<lei>`. SubjectPublicKeyInfo carries
+     the Ed25519 public key.
+   - `assemble_tenant_csr(tbs_der, signature_bytes) → String` stitches
+     the TBS + signature into a PEM CSR.
+
+3. New method in `crates/service/src/openbao.rs`:
+   - `pki_sign_csr(csr_pem, common_name) → cert_pem` POSTs to
+     `/v1/pki/sign/tenant-signer` with `X-Vault-Token` header (uses a
+     parallel reqwest client because vaultrs 0.7 doesn't expose a
+     typed helper for the pki mount).
+
+4. 5 new unit tests under `pki::csr_tests` (TBS encoding, determinism,
+   LEI presence/absence, PEM round-trip).
+
+Push + two rounds of CI feedback:
+
+```bash
+# first push
+git add Cargo.toml crates/service/Cargo.toml crates/service/src/pki.rs crates/service/src/openbao.rs
+git commit -m "feat(pki): Phase B·E1a Stage 8B — tenant CSR primitives"
+git push origin main
+# CI red: E0599 'verify_signature' not found on X509Certificate — fixed by
+#         removing it (Stage 2 TODO) rather than pulling in the `verify`
+#         x509-parser feature which brings in ring.
+```
+
+Then two API-shape iterations over `Name` / `RdnSequence`:
+
+```bash
+# round 1 fix
+git commit -am "fix(pki): x509-cert 0.2 Name is a type alias, not a newtype"
+git push origin main
+# CI red again: expected RdnSequence, found Vec<RelativeDistinguishedName>
+
+# round 2 fix (reversed the previous)
+git commit -am "fix(pki): RdnSequence IS a tuple struct — wrap the Vec"
+git push origin main
+# green
+```
+
+**Lesson:** don't trust guesses about external-crate API shape
+between major versions; iterate with CI if you don't have `cargo
+check` on the local machine. x509-cert 0.2: `Name` is a type alias for
+`RdnSequence` (a tuple struct wrapping `Vec<RelativeDistinguishedName>`),
+not the other way around.
+
+**Git:** `feat(pki): Phase B·E1a Stage 8B — tenant CSR primitives`, with
+two follow-up fixes for CI errors.
+
+---
+
+### Session · ops cleanup (task #9)
+
+**What:** clear all accumulated cargo warnings; harden deploy.yml.
+
+**How:**
+
+```bash
+# unused deps — pruned by inspection + the cargo warning output
+# - hex in common
+# - raetia-common + config in service
+# - chrono in cli
+# Edited each Cargo.toml by hand.
+
+# deprecated TimeoutLayer::new → TimeoutLayer::with_status_code(STATUS, DURATION)
+# (note the arg order — StatusCode first, which bit us in CI)
+
+# deploy.yml: force-recreate on service, policy=always on pull,
+# docker image rm --force the service image before pull.
+```
+
+**Git:** `chore: clear accumulated cargo warnings`, `fix(deploy):
+force-recreate service on env change`.
+
+---
+
+### Session · PKI Stage 2C — wire certs into `POST /v1/keys` + startup backfill
+
+**What:** finish Phase B·E1a by actually issuing tenant certs during
+key creation. The on-VPS PKI engine (Stage 2A) and the Rust CSR
+primitives (Stage 2B) existed but nothing called them. Now they do.
+
+**How:**
+
+1. New orchestrator `pki::issue_cert_for_key(openbao, identity,
+   bao_name)` runs the end-to-end flow:
+   ```
+   build_tenant_tbs(identity)             → TBS DER
+   openbao.sign(bao_name, tbs_der)        → raw Ed25519 signature
+   assemble_tenant_csr(tbs, signature)    → PEM CSR
+   openbao.pki_sign_csr(csr_pem, cn)      → PEM cert (signed by Raetia Root CA)
+   x509_parser::parse …                    → serial, notBefore, notAfter
+   ```
+
+2. `POST /v1/keys` after the existing key INSERT:
+   - Reads tenant's `legal_name` + `v_lei` + `metadata.gleif.country`.
+   - Decodes `public_key_b64` into raw 32 bytes.
+   - Calls `issue_cert_for_key`; on success UPDATEs the keys row with
+     `cert_pem` / `cert_der` / `cert_serial_hex` / `cert_not_before` /
+     `cert_not_after` / `cert_issuer_kind = 'raetia-root'`.
+   - **Non-fatal on failure** — the key is still returned (without a
+     cert) so a partial-OpenBao-PKI rollout doesn't block key
+     creation.
+
+3. `GET /v1/keys` grew the cert fields in both the row tuple + the
+   `KeySummary` output struct.
+
+4. `main.rs::backfill_tenant_certs()` runs once at service start:
+   `SELECT WHERE cert_pem IS NULL AND status='active'`, same flow
+   per row. Logs per-key success/failure; one bad row doesn't stop
+   the boot. Expected to be a no-op on every boot after the first
+   one that follows Stage 2C's deploy.
+
+5. One compile-time guess paid off, one didn't:
+   - `ASN1Time::timestamp()` exists in x509-parser 0.16 → green.
+   - No other API drift this round.
+
+**Git:** `feat(pki): Phase B·E1a Stage 2C — wire certs into /v1/keys + backfill`.
+
+**Lesson:** when a backfill runs over existing rows, SQL `UPDATE` plus
+a `continue` on error is the right shape — no partial progress, each
+key is independent. If a tenant legal_name is missing we skip rather
+than invent, and the next restart retries.
+
+**Side effect:** the first deploy that includes this change will
+run cert issuance against **every** key in the DB (sentinel +
+4 demo-anchor tenants + every sandbox key provisioned over the past
+weeks). Expect startup to be a bit chattier for ~30 seconds; after
+that `cert_pem IS NULL` returns zero rows and startup is back to
+normal.
+
+---
+
+### Session · build log + architecture doc
+
+**What:** this document, and `docs/ARCHITECTURE.md`.
+
+**How:** hand-write, no templates. Live in `raetia-service/docs/`.
+
+**Git:** `docs: build log + architecture document`.
+
+---
+
+## Current status (end of today)
+
+- Phase A: **shipped**, running at `api.raetia.swiss`.
+- Phase B · E1a Stage 1: **shipped** (verification side).
+- Phase B · E1a Stage 2A: **shipped** (CA imported into OpenBao PKI).
+- Phase B · E1a Stage 2B: **shipped** (Rust CSR + sign-csr primitives).
+- Phase B · E1a Stage 2C: **shipped** (certs issued on POST /v1/keys +
+  one-shot startup backfill).
+- Demo at `demo.raetia.swiss`: **live**, password-gated, `noindex`,
+  four scenarios, per-user sandboxes, inspector, GLEIF modal,
+  counterparty receiver modal.
+- CI pipeline: **11 jobs, all currently green** —
+  `check ×2 · audit · image · scan · sign · deploy · smoke ·
+   cli-smoke · db-tamper-smoke · demo-smoke`, with a `rollback` job
+  gated on smoke failure.
+
+## Pending
+
+| # | Task | Status |
+| --- | --- | --- |
+| #6 | `/.well-known/raetia-ca-root.pem` + `raetiactl ca show` / `raetiactl key cert <id>` | Next session |
+| #7 | Demo UI cert viewer + chain-verify step in counterparty modal | After #6 |
+| #8 | Smoke extension for certs + `docs/eidas/pki.md` writeup | After #6 |
+| #2 | Track N · N1 — NGSI-LD envelope on `POST /v1/sign` | After Phase B·E1a |
+| #3 | Track N · N2 — Smart Data Models alignment + published `@context` | After N1 |
+| #4 | Track N · N3 — Coraine sidecar + publish/subscribe adapter | After N2 |
+| Phase B·O | `.env` split (public + secret), one-command bring-up, declarative demo state, tenant DELETE endpoint | Ongoing |
+| Phase B·E2 | RFC 3161 qualified timestamps via Swisscom Trust Services TSA | Open |
+| Phase B·E3 | vLEI partnership via a GLEIF QVI | Open |
+| Phase B·E4 | SD-JWT VC emitter | Open |
+| Phase B·E5 | OIDC4VCI / OIDC4VP endpoints | Open |
+| Phase C | QTSP partnership for QES-level signatures, QEL qualification | Open |
+
+---
+
+## Commands reference — the top eight you'll keep running
+
+```bash
+# ── Pull latest + redeploy (manual, almost never needed because CI does it)
+ssh raetia@ov-13292c
+cd /opt/raetia-deploy
+git pull origin main
+docker image rm --force ghcr.io/raetia-labs/raetia-service:latest 2>/dev/null || true
+docker compose -f compose/docker-compose.yml --env-file .env pull --policy always
+docker compose -f compose/docker-compose.yml --env-file .env up -d --force-recreate service
+
+# ── Unseal OpenBao after any restart
+docker compose -f compose/docker-compose.yml --env-file .env exec openbao bao operator unseal  # ×3
+
+# ── Rotate the service token
+docker compose … exec openbao bao login -no-print
+docker compose … exec openbao bao token create -policy=raetia-service -period=72h -display-name=raetia-service
+# → paste new token into /opt/raetia-deploy/.env
+docker compose … rm -sf service
+docker compose … up -d service
+
+# ── Diagnose: what env does the running container see?
+docker inspect $(docker compose … ps -q service) \
+  --format '{{range .Config.Env}}{{println .}}{{end}}' | grep -i openbao
+
+# ── Diagnose: service logs
+docker compose -f compose/docker-compose.yml --env-file .env logs --tail=100 service
+docker compose … logs --since=5m service | grep -iE 'error|warn'
+
+# ── Re-run a smoke locally (manual verification before pushing)
+SMOKE_URL=https://api.raetia.swiss \
+SMOKE_WRITE_KEY="$RAETIA_WRITE_KEY" \
+SMOKE_TENANT_ID='<uuid>' \
+SMOKE_KEY_ID='<uuid>' \
+  bash scripts/smoke.sh
+
+# ── Caddy: validate + reload after any Caddyfile change on the VPS
+docker compose -f compose/docker-compose.yml --env-file .env exec caddy \
+  caddy validate --config /etc/caddy/Caddyfile
+docker compose -f compose/docker-compose.yml --env-file .env exec caddy \
+  caddy reload --config /etc/caddy/Caddyfile
+
+# ── Direct DB access for hand-fixes
+set -a
+. <(grep -E '^(POSTGRES_USER|POSTGRES_DB)=' /opt/raetia-deploy/.env)
+set +a
+docker compose … exec postgres \
+  psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"
+```
+
+---
+
+## Recurring gotchas — the one-page cheat sheet
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| `Error: migration N was previously applied but is missing in the resolved migrations` on startup | Stale `:latest` cached locally on the VPS from before the new migration landed | `docker pull` manually → `docker compose up -d --force-recreate service`. deploy.yml already does this now. |
+| 403 Permission Denied from OpenBao on `transit/sign/tenant-…` immediately after rotating `OPENBAO_TOKEN` | `docker compose restart service` reused the old env block | `docker compose up -d --force-recreate service` (not `restart`). |
+| `git pull` on the VPS fails with "Your local changes to the following files would be overwritten" | Per-host edits to `caddy/sites.d/demo.raetia.swiss.caddy` (bcrypt hashes) or `.env` | `git stash push <file>` → `git pull` → `git stash pop` → resolve if needed |
+| Smoke step 1 fails with `ERROR: /health did not return an ok shape` | Service is up but response didn't match the expected assertion | Check assertion syntax vs actual response shape — we accept either `{"status":"healthy"}` or `{"ok":true}` |
+| Chrome shows a blank page on demo.raetia.swiss despite 200 status | CSP header blocks inline scripts | The Caddyfile CSP block includes `script-src 'self' 'unsafe-inline'`. If it ever drops `'unsafe-inline'`, the demo page's inline JS stops running. demo-smoke step 2 asserts the full CSP prefix. |
+| Chain verify returns `ok: false` on the sentinel without any visible tamper | Non-canonical JSON regression | `canonical_event` serialisation drifted — unit tests catch this now. |
+| 504 Gateway Timeout on `POST /v1/tenants` with `company_ref` | OC is slow, `REQUEST_TIMEOUT_SECS` default 10s too short | `REQUEST_TIMEOUT_SECS=30` in `.env`. |
+| `bao token lookup <token>` echoes the token into shell history | Operator mistake | Always use `bao token lookup -accessor <accessor>` instead. |
+
+---
+
+End of log.
