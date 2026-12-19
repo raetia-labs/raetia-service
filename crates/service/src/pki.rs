@@ -453,3 +453,95 @@ mod csr_tests {
         assert!(without.len() < with_lei.len(), "no-LEI TBS should be shorter");
     }
 }
+
+// ===========================================================================
+// Phase B·E1a Stage 2C — orchestrate a tenant cert issuance end-to-end.
+//
+// Takes a tenant identity + an OpenBao handle + the transit key name;
+// returns a fully populated IssuedCert ready to persist in the keys table.
+// ===========================================================================
+
+use chrono::{DateTime, Utc};
+
+#[derive(Debug, thiserror::Error)]
+pub enum CertIssueError {
+    #[error("CSR TBS build: {0}")]
+    BuildTbs(String),
+    #[error("CSR assemble: {0}")]
+    Assemble(String),
+    #[error("openbao transit sign: {0}")]
+    TransitSign(String),
+    #[error("openbao pki sign: {0}")]
+    PkiSign(String),
+    #[error("parse issued cert: {0}")]
+    Parse(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct IssuedCert {
+    pub pem: String,
+    pub der: Vec<u8>,
+    pub serial_hex: String,
+    pub not_before: DateTime<Utc>,
+    pub not_after: DateTime<Utc>,
+}
+
+/// Issue one tenant cert. The tenant's Ed25519 private key lives in
+/// OpenBao transit and is never pulled out — we sign the CSR's TBS DER
+/// via `openbao.sign(bao_name, …)` and OpenBao PKI's /pki/sign endpoint
+/// handles the CA side.
+pub async fn issue_cert_for_key(
+    openbao: &crate::openbao::OpenBao,
+    identity: &TenantCsrIdentity,
+    bao_name: &str,
+) -> Result<IssuedCert, CertIssueError> {
+    // 1. build the TBS (CertificationRequestInfo) DER
+    let tbs = build_tenant_tbs(identity).map_err(|e| CertIssueError::BuildTbs(e.to_string()))?;
+
+    // 2. tenant signs its own CSR via OpenBao transit
+    let sig = openbao
+        .sign(bao_name, &tbs)
+        .await
+        .map_err(|e| CertIssueError::TransitSign(e.to_string()))?;
+
+    // 3. stitch into a PEM CSR
+    let csr_pem =
+        assemble_tenant_csr(&tbs, &sig).map_err(|e| CertIssueError::Assemble(e.to_string()))?;
+
+    // 4. OpenBao PKI's Raetia Root CA signs the CSR
+    let cert_pem = openbao
+        .pki_sign_csr(&csr_pem, &identity.legal_name)
+        .await
+        .map_err(|e| CertIssueError::PkiSign(e.to_string()))?;
+
+    // 5. parse the issued cert so we can persist serial + validity
+    let (_, pem) = parse_x509_pem(cert_pem.as_bytes())
+        .map_err(|e| CertIssueError::Parse(format!("PEM: {e}")))?;
+    let cert_der = pem.contents.clone();
+    let (_, cert) = X509Certificate::from_der(&cert_der)
+        .map_err(|e| CertIssueError::Parse(format!("DER: {e}")))?;
+
+    let serial_hex = hex::encode_upper(cert.raw_serial());
+
+    // x509-parser returns `ASN1Time`; convert to chrono via its Unix timestamp
+    // helper so the chrono column types in the DB are happy.
+    let not_before = asn1_time_to_chrono(&cert.validity().not_before)
+        .map_err(|e| CertIssueError::Parse(format!("notBefore: {e}")))?;
+    let not_after = asn1_time_to_chrono(&cert.validity().not_after)
+        .map_err(|e| CertIssueError::Parse(format!("notAfter: {e}")))?;
+
+    Ok(IssuedCert {
+        pem: cert_pem,
+        der: cert_der,
+        serial_hex,
+        not_before,
+        not_after,
+    })
+}
+
+fn asn1_time_to_chrono(t: &x509_parser::time::ASN1Time) -> Result<DateTime<Utc>, String> {
+    // x509-parser 0.16 wraps `time::OffsetDateTime`. `.timestamp()` is the
+    // ASN1Time helper; it delegates to OffsetDateTime::unix_timestamp().
+    let ts = t.timestamp();
+    DateTime::<Utc>::from_timestamp(ts, 0).ok_or_else(|| format!("unix ts {ts} out of range"))
+}
