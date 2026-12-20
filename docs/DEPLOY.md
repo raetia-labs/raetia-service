@@ -1,0 +1,642 @@
+# Deployment · VPS runbook
+
+Operator runbook for the Raetia PoC box behind `api.raetia.swiss` and
+`demo.raetia.swiss`. Chronological: the commands we actually ran, in
+the order we ran them, with the current state of the live host at the
+end. Keep this honest — when something changes on the box, change this
+file in the same PR.
+
+Related docs: `ARCHITECTURE.md` (what the service does) and
+`BUILD-LOG.md` (session-by-session history with `What / How / Lesson /
+Side-effect` entries). Infrastructure code lives in the sibling repo
+[`raetia-deploy`](../../raetia-deploy/) — this document explains how we
+drove it on the live host.
+
+---
+
+## 1. Current state (as of this writing)
+
+| Item | Value |
+| --- | --- |
+| Hostname | `ov-13292c` |
+| Provider | Infomaniak VPS Lite |
+| OS | Ubuntu 26.04 LTS |
+| Shape | 4 vCPU · 8 GB RAM · 160 GB NVMe · 1 Gbps |
+| Public IPv4 | `200.234.77.205` |
+| Operator user | `raetia` (passwordless sudo, docker group) |
+| Deploy dir | `/opt/raetia-deploy` (git clone, auto-pulled by CI) |
+| Firewall | UFW: 22, 80, 443 open; all else denied |
+| Intrusion | fail2ban enabled |
+| Container runtime | Docker CE + compose plugin (apt from download.docker.com) |
+| Image verification | cosign v2.4.1 in `/usr/local/bin/cosign` |
+| Swap | 4 GB `/swapfile`, `vm.swappiness=10` |
+
+Containers (all on the `raetia` compose network):
+
+| Container | Image | Role |
+| --- | --- | --- |
+| `raetia-postgres-1` | `postgres:16-alpine` | Primary store (schema `raetia`) |
+| `raetia-openbao-1` | `openbao/openbao:latest` | Transit (Ed25519) + PKI (Root CA) |
+| `raetia-service-1` | `ghcr.io/raetia-labs/raetia-service:latest` | Rust API — the service |
+| `raetia-caddy-1` | `caddy:2-alpine` | TLS + reverse proxy + static demo site |
+
+Public endpoints:
+
+| Host | Served by | Notes |
+| --- | --- | --- |
+| `api.raetia.swiss` | Caddy → `service:8080` | Public API; writes require `X-Raetia-Key` |
+| `demo.raetia.swiss` | Caddy static + `/demo-api/*` reverse-proxy | basic-auth gated; `X-Raetia-Key` injected server-side so page JS never sees it |
+
+Trust anchor:
+
+- Raetia Root CA — self-signed Ed25519, 10-year validity, subject
+  `C=CH, O=Raetia Labs AG, CN=Raetia Root CA`.
+- SHA-256 fingerprint
+  `E5:EC:14:29:7C:6E:8F:1B:E5:13:F8:C5:9A:C3:EC:23:5F:F1:E5:4F:25:9F:1F:14:94:72:5F:EB:B8:7B:95:88`
+- Stored as PEM on disk under `/opt/raetia-deploy/data/pki/`
+  (`raetia-ca-root.pem` world-readable, `raetia-ca-root.key.pem`
+  `0400 raetia:raetia`) AND imported into OpenBao's `pki/` mount with
+  the same bytes, so the fingerprint is preserved across the file
+  and the engine.
+- Tenant certs are issued by the `pki/roles/tenant-signer` role,
+  TTL 2 years, issuer `C=CH, O=Raetia Labs AG, OU=Tenant, CN=<legal_name>`,
+  SAN carries `organizationIdentifier=LEIXG-<lei>`.
+
+Persistent state on host:
+
+```
+/opt/raetia-deploy/
+├── .env                             # secrets: POSTGRES_PASSWORD, OPENBAO_TOKEN,
+│                                    # RAETIA_WRITE_KEY, RAETIA_DEMO_WRITE_KEY, ACME_EMAIL
+├── compose/data/
+│   ├── postgres/                    # Postgres volume
+│   ├── caddy/                       # ACME account + Let's Encrypt certs
+│   ├── caddy-config/
+│   └── caddy-logs/
+└── data/pki/
+    ├── raetia-ca-root.pem           # trust anchor (publishable)
+    └── raetia-ca-root.key.pem       # CA private key (0400, DO NOT ROTATE)
+```
+
+OpenBao raft storage lives in the named volume `raetia_openbao_data`
+(not bind-mounted on purpose — the only recovery path is from the
+unseal keys + root token in the password manager).
+
+---
+
+## 2. From zero to `demo.raetia.swiss` — chronology
+
+Every step below ran on the current live host at least once. Re-running
+most of them is either idempotent or guarded.
+
+### Step 1 · Provision the VPS
+
+- Ordered an Infomaniak VPS Lite (4/8/160) in `GRA` (Gravelines).
+- Chose Ubuntu 26.04 LTS at provisioning time.
+- Received an IP and the default `ubuntu` user with our SSH key.
+- Pointed DNS at the host:
+  - `api.raetia.swiss`  A → `200.234.77.205`
+  - `demo.raetia.swiss` A → `200.234.77.205`
+- Waited for DNS to settle before touching Caddy, so Let's Encrypt's
+  HTTP-01 challenge would succeed on first start.
+
+### Step 2 · First-boot bootstrap (one-shot)
+
+As the default `ubuntu` user over SSH:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/raetia-labs/raetia-deploy/main/bootstrap/00_system.sh \
+  | sudo bash
+```
+
+`bootstrap/00_system.sh` is idempotent and does, in order:
+
+1. `apt update && apt -y upgrade`
+2. Installs base packages: `ca-certificates curl gnupg git ufw fail2ban
+   unattended-upgrades rsync htop jq zsh vim`.
+3. Downloads cosign v2.4.1 into `/usr/local/bin/cosign` (the CI deploy
+   workflow verifies the signed image before `docker compose up`).
+4. Creates a 4 GB swapfile at `/swapfile`, adds it to `/etc/fstab`,
+   sets `vm.swappiness=10` via `/etc/sysctl.d/99-raetia-swappiness.conf`
+   (OpenBao + Postgres prefer RAM; swap is for cushion, not routine
+   use).
+5. Enables unattended-upgrades.
+6. Resets UFW, allows 22/80/443, enables it.
+7. Enables fail2ban.
+8. Installs Docker CE + compose plugin from Docker's own apt repo.
+9. Creates the `raetia` user, adds it to `docker`, copies
+   `/home/ubuntu/.ssh/authorized_keys` so the operator keeps SSH access
+   via `raetia@`, grants passwordless sudo (Phase A convenience —
+   Phase C tightens this).
+10. Clones `raetia-deploy` into `/opt/raetia-deploy` (or `git pull`s
+    if it's already there).
+
+The script prints a next-steps block when done. From that point on,
+stop using `ubuntu@` and log in as `raetia@`.
+
+### Step 3 · First `.env`
+
+```bash
+ssh raetia@200.234.77.205
+cd /opt/raetia-deploy
+cp .env.example .env
+```
+
+Edit `.env` and set:
+
+- `POSTGRES_PASSWORD` — `openssl rand -hex 24`.
+- `RAETIA_HOST=api.raetia.swiss`, `ACME_EMAIL=developer@chayus.com`.
+- `RAETIA_WRITE_KEY` — `openssl rand -hex 32`. This is the shared secret
+  mutating `/v1/*` endpoints require in the `X-Raetia-Key` header.
+- `RAETIA_DEMO_WRITE_KEY` — in Phase A this is set equal to
+  `RAETIA_WRITE_KEY`; in Phase B it will become a scoped demo-only
+  token (see `ARCHITECTURE.md §9`).
+- `OPENBAO_TOKEN` — leave blank for now; filled in after Step 5.
+- `DATABASE_URL` — rewrite the password portion to the new
+  `POSTGRES_PASSWORD`.
+- `OPENCORPORATES_API_KEY` — left blank for the demo (GLEIF-only).
+- `SERVICE_IMAGE=ghcr.io/raetia-labs/raetia-service:latest`.
+
+### Step 4 · Bring up Postgres, OpenBao, and Caddy
+
+```bash
+cd /opt/raetia-deploy
+docker compose -f compose/docker-compose.yml --env-file .env up -d \
+  postgres openbao caddy
+```
+
+- Postgres initializes an empty cluster; the service's migrations
+  (crate `service` embeds `sqlx` migrations under `migrations/`) run
+  later when the service container starts for the first time.
+- Caddy will get a Let's Encrypt cert for `api.raetia.swiss` on first
+  request. If DNS isn't ready yet, Caddy keeps retrying — tail with
+  `docker logs raetia-caddy-1`.
+- OpenBao starts **sealed** — this is correct. The service container
+  intentionally doesn't start yet (we haven't filled `OPENBAO_TOKEN`).
+
+### Step 5 · OpenBao one-time init + unseal + provision
+
+Run **once**, inside the OpenBao container.
+
+```bash
+docker exec -it raetia-openbao-1 sh /openbao/scripts/openbao-init.sh
+```
+
+Prints 5 unseal keys and 1 root token. Copy every line into the
+password manager **before the script exits**. They cannot be
+recovered.
+
+Then unseal (three of five keys required):
+
+```bash
+docker exec -it raetia-openbao-1 sh /openbao/scripts/openbao-unseal.sh
+```
+
+The script hides keys from the tty scrollback with `stty -echo`.
+
+Provision the transit mount, the `raetia-service` policy, and a
+service-scoped periodic token:
+
+```bash
+docker exec -it raetia-openbao-1 sh /openbao/scripts/openbao-provision.sh
+```
+
+The policy the script writes is the Phase A policy (transit only). We
+later widen it in Step 7. Script prints a `token` value — paste it
+into `/opt/raetia-deploy/.env` as `OPENBAO_TOKEN=...` and bring the
+service up:
+
+```bash
+docker compose -f compose/docker-compose.yml --env-file .env up -d service
+```
+
+The root token stays in the password manager — it's for occasional
+admin only.
+
+### Step 6 · Raetia Root CA (one-time)
+
+```bash
+sudo bash /opt/raetia-deploy/scripts/ca-init.sh
+```
+
+Generates an Ed25519 keypair + self-signed root cert (10-year
+validity) into `/opt/raetia-deploy/data/pki/`. Idempotent: refuses to
+overwrite an existing CA — rotating the root is a Phase B·H plan, not
+a slip of the keyboard.
+
+Back up the CA private key off the box the same session:
+
+```bash
+# on the VPS
+sudo cp /opt/raetia-deploy/data/pki/raetia-ca-root.key.pem ~/raetia-ca-root.key.pem.backup
+sudo chown raetia:raetia ~/raetia-ca-root.*.backup
+chmod 0400 ~/raetia-ca-root.key.pem.backup
+
+# on the laptop
+scp -i Chandra-MacBookAir raetia@200.234.77.205:~/raetia-ca-root.*.backup .
+# → store as a Secure Note, label: "Raetia Root CA private key · DO NOT ROTATE"
+
+# then shred the backup, both sides
+ssh raetia@200.234.77.205 'shred -u ~/raetia-ca-root.key.pem.backup'
+```
+
+Confirm fingerprint matches §1:
+
+```bash
+sudo openssl x509 -in /opt/raetia-deploy/data/pki/raetia-ca-root.pem \
+  -noout -fingerprint -sha256
+```
+
+### Step 7 · OpenBao PKI engine (Stage 2A)
+
+Widen the service policy first — `scripts/openbao-service-policy.hcl`
+in the deploy repo is the source of truth.
+
+```bash
+COMPOSE="docker compose -f /opt/raetia-deploy/compose/docker-compose.yml --env-file /opt/raetia-deploy/.env"
+
+$COMPOSE exec openbao bao login -no-print        # paste the root token
+$COMPOSE exec -T openbao bao policy write raetia-service - \
+  < /opt/raetia-deploy/scripts/openbao-service-policy.hcl
+```
+
+The widened policy grants the service: `transit/{keys,sign,verify}/tenant-*`,
+`pki/sign/tenant-signer`, `pki/{cert/ca,ca/pem}` (read),
+`auth/token/{lookup,renew}-self`, and `sys/mounts(/transit)` for the
+startup self-check.
+
+Then bring up the PKI mount and import the Root CA bytes:
+
+```bash
+sudo bash /opt/raetia-deploy/scripts/openbao-pki-init.sh
+```
+
+The script is idempotent and, in order:
+
+1. Enables `pki/` if missing.
+2. `max_lease_ttl=87600h` (matches the 10-year root).
+3. Imports the on-disk CA bundle (cert + key) into OpenBao via
+   `pki/config/ca` — **only if** OpenBao doesn't already have a CA with
+   a different fingerprint (refuses to overwrite).
+4. Configures AIA/CDP URLs pointing at
+   `https://api.raetia.swiss/.well-known/raetia-ca-root.pem` (served by
+   task #6, not live yet).
+5. Writes the `tenant-signer` role: `allow_any_name=true`,
+   `use_csr_common_name=true`, `use_csr_sans=true`,
+   `ttl=max_ttl=17520h` (2 years), `ou=Tenant`,
+   `organization=Raetia Labs AG`, `country=CH`.
+
+After this step, `POST /v1/keys` on the service issues a tenant cert
+in the same transaction (Stage 2C — see `ARCHITECTURE.md §4.2`).
+
+### Step 8 · Mint a fresh service token under the widened policy
+
+The service token minted in Step 5 only had the Phase A (transit-only)
+policy. Mint a replacement under the new one:
+
+```bash
+$COMPOSE exec openbao bao token create -policy=raetia-service \
+  -period=72h -display-name=raetia-service -format=table
+```
+
+Paste the new `token` value into `.env` as `OPENBAO_TOKEN=...`, then
+**force-recreate the service** so the new env is in the container:
+
+```bash
+cd /opt/raetia-deploy
+docker compose -f compose/docker-compose.yml --env-file .env rm -sf service
+docker compose -f compose/docker-compose.yml --env-file .env up -d service
+```
+
+`docker compose restart` would reuse the stale env block — see
+"Known gotchas" below.
+
+### Step 9 · Caddy: demo site basic-auth
+
+`caddy/sites.d/demo.raetia.swiss.caddy` holds the demo site's config,
+including the basic-auth principals. Each line is one viewer. Generate
+a bcrypt hash per viewer:
+
+```bash
+docker run --rm caddy caddy hash-password --plaintext 'the-password'
+```
+
+Edit the Caddyfile and paste the hash — this file is a tracked git
+file, so the live Caddyfile diverges from the repo on the VPS (we
+`git stash` the per-host bcrypt hash before every `git pull` and
+restore it after):
+
+```bash
+cd /opt/raetia-deploy
+git stash push caddy/sites.d/demo.raetia.swiss.caddy -m "vps bcrypt hash"
+git pull --ff-only origin main
+git stash pop
+
+docker compose -f compose/docker-compose.yml --env-file .env exec \
+  caddy caddy validate --config /etc/caddy/Caddyfile
+docker compose -f compose/docker-compose.yml --env-file .env exec \
+  caddy caddy reload --config /etc/caddy/Caddyfile
+```
+
+**Lesson** (also in `BUILD-LOG.md`): the Caddyfile holds per-host
+secrets. Either accept the stash-dance, or move the hashes to an
+env-file. We chose the stash-dance for Phase A to keep the Caddy
+config fully declarative; Phase B will move to an env-file.
+
+### Step 10 · Seed demo tenants and provenance chains
+
+From the laptop (not the VPS — the scripts hit the public API):
+
+```bash
+cd ~/Documents/Claude/Projects/GLIEF-ADFINIS/raetia-deploy
+export RAETIA_URL=https://api.raetia.swiss
+export RAETIA_WRITE_KEY='<value from VPS .env>'
+bash bootstrap/demo-bootstrap.sh     # 4 scenario tenants + one key each
+bash bootstrap/demo-seed-chain.sh    # ~15 historical signed events
+```
+
+Idempotent. `demo-bootstrap.sh` creates `demo-treasury-novartis`,
+`demo-batch-lonza`, `demo-custody-clariant`, `demo-insurance-zurich`,
+each bound to a live GLEIF LEI. `demo-seed-chain.sh` looks tenants up
+by LEI (stable) and posts a handful of historical sign events so the
+demo page's timeline is populated on first open.
+
+Verify at `https://demo.raetia.swiss` — the sandbox header should
+show your basic-auth principal and the timeline for each scenario
+should have events.
+
+### Step 11 · CI deploy wiring
+
+Secrets to set in the `raetia-labs/raetia-deploy` repo's GitHub
+Actions config:
+
+| Secret | Value |
+| --- | --- |
+| `DEPLOY_SSH_HOST` | `200.234.77.205` |
+| `DEPLOY_SSH_USER` | `raetia` |
+| `DEPLOY_SSH_KEY` | PEM for a dedicated deploy key added to `~raetia/.ssh/authorized_keys` |
+
+`.github/workflows/deploy.yml` then runs on every push to `main`. The
+inline script:
+
+```bash
+cd /opt/raetia-deploy
+git pull --ff-only origin main
+
+# Force-remove the cached :latest tag so the next pull hits ghcr.io.
+# Prevents stale-image drift (see Incident 1 below).
+docker image rm --force ghcr.io/raetia-labs/raetia-service:latest 2>/dev/null || true
+
+docker compose -f compose/docker-compose.yml --env-file .env pull --policy always
+
+# Scoped --force-recreate so .env changes actually propagate into the
+# service container (see Incident 2 below).
+docker compose -f compose/docker-compose.yml --env-file .env up -d \
+  --remove-orphans --force-recreate service
+docker compose -f compose/docker-compose.yml --env-file .env up -d --remove-orphans
+
+docker system prune -f --filter "until=168h"
+docker compose -f compose/docker-compose.yml --env-file .env ps
+```
+
+Image signing is upstream — the service image at
+`ghcr.io/raetia-labs/raetia-service:latest` is cosign-signed before it
+lands in GHCR, and the Rekor transparency log holds the record.
+
+---
+
+## 3. Day-to-day ops
+
+### Ship a new service version
+
+Push to `raetia-labs/raetia-service:main`. The service's own CI
+(`service-deploy.yml`) builds, scans, cosign-signs, publishes to GHCR,
+then invokes the deploy workflow in `raetia-deploy` which SSHs into the
+VPS. Smoke tier A runs post-deploy. No VPS keyboard needed.
+
+To deploy manually (for a hotfix branch, or when CI is down):
+
+```bash
+ssh raetia@200.234.77.205
+cd /opt/raetia-deploy
+docker image rm --force ghcr.io/raetia-labs/raetia-service:latest 2>/dev/null || true
+docker compose -f compose/docker-compose.yml --env-file .env pull --policy always
+docker compose -f compose/docker-compose.yml --env-file .env up -d --force-recreate service
+```
+
+### Unseal OpenBao after a reboot
+
+OpenBao comes up sealed on every restart. The service container
+crash-loops until it's unsealed.
+
+```bash
+ssh raetia@200.234.77.205
+docker exec -it raetia-openbao-1 sh /openbao/scripts/openbao-unseal.sh
+# paste 3 of the 5 unseal keys from the password manager
+```
+
+Service will reconnect on its next retry (seconds).
+
+### Rotate the service's OpenBao token
+
+```bash
+COMPOSE="docker compose -f /opt/raetia-deploy/compose/docker-compose.yml --env-file /opt/raetia-deploy/.env"
+
+$COMPOSE exec openbao bao login -no-print   # paste root token
+
+# Mint the replacement BEFORE revoking the current one.
+$COMPOSE exec openbao bao token create -policy=raetia-service \
+  -period=72h -display-name=raetia-service -format=table
+
+# Update .env in-place; do NOT echo the token.
+nano /opt/raetia-deploy/.env
+
+# Force-recreate service so fresh env is in the container.
+cd /opt/raetia-deploy
+docker compose -f compose/docker-compose.yml --env-file .env rm -sf service
+docker compose -f compose/docker-compose.yml --env-file .env up -d service
+
+# Revoke the old token by accessor (never type the old value again).
+$COMPOSE exec openbao bao token revoke -accessor <old-accessor>
+```
+
+### Rotate the write key (`X-Raetia-Key`)
+
+```bash
+# new value
+openssl rand -hex 32
+
+# update /opt/raetia-deploy/.env (both RAETIA_WRITE_KEY and
+# RAETIA_DEMO_WRITE_KEY in Phase A)
+nano /opt/raetia-deploy/.env
+
+# force-recreate the containers that consume it
+docker compose -f compose/docker-compose.yml --env-file .env rm -sf service caddy
+docker compose -f compose/docker-compose.yml --env-file .env up -d service caddy
+```
+
+Clients (`raetiactl`, the bootstrap scripts) need the new value too —
+distribute it out-of-band.
+
+### Add a demo viewer
+
+```bash
+# from laptop
+docker run --rm caddy caddy hash-password --plaintext 'their-password'
+
+# on VPS
+cd /opt/raetia-deploy
+git stash push caddy/sites.d/demo.raetia.swiss.caddy -m "vps bcrypt hash"
+git pull --ff-only origin main
+git stash pop
+# → add the `user hash` line under basic_auth
+docker compose -f compose/docker-compose.yml --env-file .env exec \
+  caddy caddy reload --config /etc/caddy/Caddyfile
+```
+
+Each basic-auth principal gets their own isolated sandbox tenants on
+first login (see `ARCHITECTURE.md §9`).
+
+### Update the demo site HTML
+
+`demo-site/index.html` is bind-mounted into Caddy at `/srv/demo-site`.
+Push to `raetia-deploy:main`; `deploy.yml` pulls on the VPS within
+~15 s. No Caddy reload needed — `file_server` reads live from disk.
+
+### Back up
+
+Three things to back up:
+
+- Postgres: `pg_dump` via `docker exec`. There is no automatic cadence
+  in Phase A — the demo state is derivable from GLEIF + a re-run of
+  `demo-bootstrap.sh` + `demo-seed-chain.sh`. Phase B adds nightly
+  logical dumps to object storage.
+- OpenBao raft (`raetia_openbao_data` volume): catastrophic-only
+  restore depends on the unseal keys + root token in the password
+  manager; the volume itself isn't exported. Tenant private keys exist
+  only in this volume.
+- The Root CA private key: already in the password manager (Step 6).
+  Never regenerate it — doing so invalidates every tenant cert ever
+  issued.
+
+---
+
+## 4. Known gotchas
+
+Three production incidents hit during Phase A. All have permanent
+fixes in `deploy.yml` now; these are here so you know what to look for
+if symptoms recur.
+
+### Gotcha 1 · Stale `:latest` image cached locally
+
+**Symptom:** service restart-loops with
+`Error: migration N was previously applied but is missing in the resolved migrations`
+after a successful CI deploy.
+
+**Cause:** `docker compose pull` silently reused the locally cached
+image tag without hitting GHCR, so the running container is from
+*before* the new migration was added.
+
+**Permanent fix** (already in `deploy.yml`):
+
+```bash
+docker image rm --force ghcr.io/raetia-labs/raetia-service:latest 2>/dev/null || true
+docker compose pull --policy always
+```
+
+**Manual recovery** if it ever happens again:
+
+```bash
+docker pull ghcr.io/raetia-labs/raetia-service:latest
+docker inspect ghcr.io/raetia-labs/raetia-service:latest --format='{{.Id}}'
+cd /opt/raetia-deploy
+docker compose -f compose/docker-compose.yml --env-file .env up -d --force-recreate service
+```
+
+### Gotcha 2 · Stale env in long-running container
+
+**Symptom:** rotated `OPENBAO_TOKEN` in `.env`, service comes back up
+but every `transit/sign/tenant-*` call returns 403.
+
+**Cause:** `docker compose restart` and plain `docker compose up -d`
+both reuse the existing container's resolved env block — the new `.env`
+isn't picked up unless the container is recreated.
+
+**Diagnosis:**
+
+```bash
+docker inspect $(docker compose -f compose/docker-compose.yml --env-file .env ps -q service) \
+  --format '{{range .Config.Env}}{{println .}}{{end}}' | grep -i openbao
+# shows the old token prefix
+```
+
+**Permanent fix** (already in `deploy.yml`): scoped `--force-recreate
+service` on every deploy.
+
+### Gotcha 3 · Token accidentally pasted into chat
+
+Standard response: revoke by accessor (not value), mint a replacement,
+only look at the new value in the terminal.
+
+```bash
+# revoke using the accessor from the same output block as the leak
+docker exec raetia-openbao-1 bao token revoke -accessor <accessor>
+
+# mint; keep terminal clean
+docker exec raetia-openbao-1 bao token create -policy=raetia-service \
+  -period=72h -display-name=raetia-service
+
+# write to .env without echo
+nano /opt/raetia-deploy/.env
+
+# force-recreate so the new token is in the container
+cd /opt/raetia-deploy
+docker compose -f compose/docker-compose.yml --env-file .env rm -sf service
+docker compose -f compose/docker-compose.yml --env-file .env up -d service
+
+# sanity
+docker inspect $(docker compose -f compose/docker-compose.yml --env-file .env ps -q service) \
+  --format '{{range .Config.Env}}{{println .}}{{end}}' | grep -i openbao
+```
+
+---
+
+## 5. Where things live (quick reference)
+
+| Need | Where |
+| --- | --- |
+| Compose file | `/opt/raetia-deploy/compose/docker-compose.yml` |
+| Secrets | `/opt/raetia-deploy/.env` |
+| OpenBao config | `/opt/raetia-deploy/openbao/config.hcl` |
+| OpenBao scripts | `/opt/raetia-deploy/scripts/` (mounted at `/openbao/scripts` in container) |
+| OpenBao service policy | `/opt/raetia-deploy/scripts/openbao-service-policy.hcl` |
+| Caddy top-level | `/opt/raetia-deploy/caddy/Caddyfile` |
+| Caddy per-site | `/opt/raetia-deploy/caddy/sites.d/*.caddy` |
+| Demo static site | `/opt/raetia-deploy/demo-site/` (served at `/srv/demo-site` in container) |
+| Raetia Root CA | `/opt/raetia-deploy/data/pki/raetia-ca-root.pem` (cert, 0644) + `.key.pem` (0400) |
+| Postgres data | `/opt/raetia-deploy/compose/data/postgres/` (bind) |
+| Caddy data | `/opt/raetia-deploy/compose/data/caddy{,-config,-logs}/` (bind) |
+| OpenBao raft | `raetia_openbao_data` (named volume) |
+| CI deploy workflow | `raetia-labs/raetia-deploy → .github/workflows/deploy.yml` |
+| Deploy secrets | `DEPLOY_SSH_HOST`, `DEPLOY_SSH_USER`, `DEPLOY_SSH_KEY` in GitHub Actions |
+
+---
+
+## 6. Phase B → Phase C migration notes
+
+Already captured in `ARCHITECTURE.md` and `BUILD-LOG.md`; listing here
+the deploy-side items only so you know what will change under your
+feet.
+
+- Postgres splits off onto its own host or managed service.
+- OpenBao moves to multi-node raft + HSM-backed unseal.
+- The on-disk Root CA private key is retired — Phase C either moves
+  the CA into OpenBao's PKI engine as the material source (same
+  fingerprint) or lifts it to an HSM-backed CA. Either way the trust
+  anchor pilots pinned stays valid; existing tenant certs keep
+  validating until natural expiry.
+- Caddy basic-auth gets replaced by a real OIDC proxy.
+- `RAETIA_WRITE_KEY` as a shared secret retires in favour of
+  per-caller mTLS + tenant JWTs.
+- `/opt/raetia-deploy/data/` moves off the primary box onto a
+  redundant volume.
