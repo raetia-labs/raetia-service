@@ -491,6 +491,7 @@ jobs:
           SMOKE_URL:        https://api.raetia.swiss
           SMOKE_WRITE_KEY:  ${{ secrets.SMOKE_WRITE_KEY }}
           SMOKE_TENANT_ID:  ${{ secrets.SMOKE_TENANT_ID }}
+          SMOKE_CA_FINGERPRINT: ${{ secrets.SMOKE_CA_FINGERPRINT }}
         with:
           host:     ${{ secrets.DEPLOY_SSH_HOST }}
           username: ${{ secrets.DEPLOY_SSH_USER }}
