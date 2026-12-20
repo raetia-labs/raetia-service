@@ -999,6 +999,68 @@ and the pin check turns on retroactively.
 
 ---
 
+### Session · PR integration smoke (CI job `pr-smoke`)
+
+**What:** every pull request now spins the entire stack up on GitHub's
+own runner VM — Postgres + OpenBao + the service built from the PR's
+HEAD — and runs `scripts/smoke.sh` against `http://127.0.0.1:8080`
+before CI reports green. GitHub provisions the VM for the job and
+destroys it on exit; no external infra, no persistent box, no cost per
+PR beyond runner minutes.
+
+**How:** new `pr-smoke` job in `.github/workflows/ci.yml`, gated on
+`if: github.event_name == 'pull_request'` so `push`-to-main stays on
+the production deploy-and-smoke-the-VPS path.
+
+Topology inside the job:
+
+- Postgres via GitHub Actions `services:` (postgres:16-alpine, mapped
+  to localhost:5432 with a pg_isready healthcheck).
+- OpenBao via `docker run openbao/openbao server -dev
+  -dev-root-token-id=root -dev-listen-address=0.0.0.0:8200`. `services:`
+  can't override the container command cleanly, so we drive it with
+  `docker run`. Dev mode comes up unsealed with a known root token —
+  perfect for a throwaway test; never used outside CI.
+- A throwaway Ed25519 Root CA generated with `openssl` into
+  `/tmp/raetia-pki/raetia-ca-root.pem`. Same shape as
+  `raetia-deploy/scripts/ca-init.sh` produces on the VPS, so the
+  service's `RaetiaCa::load_from_file` parse + fingerprint path runs
+  the same code.
+- Service built with `cargo build -p raetia-service --features demo`
+  (debug, faster than release; still gets us the `/v1/demo/*` path
+  smoke step 7 exercises), started via `nohup ... &`, pointed at the
+  three above through env.
+- A sentinel tenant + key created in-process via `POST /v1/tenants`
+  (Novartis AG LEI, same as `scripts/smoke-bootstrap.sh` default) and
+  `POST /v1/keys`, their UUIDs exported as step outputs.
+- `scripts/smoke.sh` run with `SMOKE_URL=http://127.0.0.1:8080`,
+  `SMOKE_TENANT_ID`, `SMOKE_KEY_ID` from the sentinel step,
+  `SMOKE_CA_FINGERPRINT` from the generated CA step — so Stage 3A's
+  step 9 pin check is on in CI from day one.
+
+On failure, a trailing step dumps the last 300 lines of the service
+and openbao logs so the diagnosis doesn't require a re-run.
+
+**Non-goals:** Caddy config, Let's Encrypt, DNS, the real GHCR image
+flow and cosign verification. All of those still live on the
+push-to-main `smoke` job that hits the live VPS post-deploy.
+OpenCorporates (smoke step 8) is skipped automatically when no API
+key is configured — fine for CI.
+
+**Lesson:** GitHub's runner itself IS the disposable VM people usually
+reach for Hetzner/DigitalOcean APIs to build. For an integration test
+that doesn't need TLS + DNS, you don't need external infra at all —
+you just need to stand the stack up on `localhost`.
+
+**Side effect:** `pr-smoke` adds ~2–3 min to PR CI. Trade-off accepted:
+`check` catches compilation + unit tests, `pr-smoke` catches the real
+HTTP + Postgres + OpenBao + migration + `/.well-known` surface before
+merge. The two jobs together are the PR gate; `audit` runs alongside.
+
+**Git:** `ci: pr-smoke job — full stack on runner + smoke.sh against localhost`.
+
+---
+
 ### Session · deployment runbook (`docs/DEPLOY.md`)
 
 **What:** operator runbook for the live VPS. Chronological — the

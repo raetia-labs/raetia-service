@@ -44,6 +44,167 @@ jobs:
             --ignore RUSTSEC-2023-0071 \
             --ignore RUSTSEC-2026-0543
 
+  # ---- PR integration smoke -----------------------------------------------
+  # On every pull_request, GitHub provisions a fresh Ubuntu VM for this job.
+  # We stand the whole stack up on that VM (Postgres as a services:
+  # container, OpenBao in dev mode via `docker run`, the Rust service built
+  # from this commit) and run the regular smoke.sh against it. When the job
+  # ends, GitHub reclaims the VM. No external infra, no Caddy/TLS, no
+  # external DNS — we hit http://127.0.0.1:8080 directly. Catches the real
+  # HTTP + Postgres + OpenBao integration surface that `check` cannot.
+  #
+  # Does NOT run on push to main — production has its own `smoke` job that
+  # hits the live VPS after deploy.
+  pr-smoke:
+    needs: [check, audit]
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: raetia
+          POSTGRES_PASSWORD: raetia
+          POSTGRES_DB: raetia
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U raetia -d raetia"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      # OpenBao needs the `-dev` flag on its CLI to boot unsealed with a
+      # fixed root token; GitHub Actions `services:` entries can't override
+      # the container command cleanly, so we `docker run` it ourselves.
+      - name: start OpenBao in dev mode
+        run: |
+          docker run -d --name openbao \
+            -p 8200:8200 \
+            --cap-add IPC_LOCK \
+            openbao/openbao:latest \
+            server -dev -dev-listen-address=0.0.0.0:8200 -dev-root-token-id=root
+          # Wait up to 20s for /v1/sys/health to say initialised + unsealed.
+          for i in $(seq 1 20); do
+            if curl -sf http://127.0.0.1:8200/v1/sys/health \
+                 | jq -e '.initialized == true and .sealed == false' >/dev/null 2>&1; then
+              echo "openbao healthy"
+              break
+            fi
+            sleep 1
+          done
+          curl -sf http://127.0.0.1:8200/v1/sys/health | jq .
+
+      # Throwaway Ed25519 root CA — identical shape to what ca-init.sh
+      # produces on the VPS, so the service's RaetiaCa::load_from_file
+      # path exercises the same parse + fingerprint logic. The private key
+      # is discarded with the VM; this CA signs nothing in the PR smoke.
+      - name: generate throwaway Raetia Root CA
+        id: ca
+        run: |
+          mkdir -p /tmp/raetia-pki
+          openssl genpkey -algorithm ed25519 -out /tmp/raetia-pki/raetia-ca-root.key.pem
+          openssl req -x509 -new -key /tmp/raetia-pki/raetia-ca-root.key.pem \
+            -out /tmp/raetia-pki/raetia-ca-root.pem -days 30 \
+            -subj "/C=CH/O=Raetia Labs AG/CN=Raetia CI Root CA" \
+            -addext "basicConstraints=critical,CA:TRUE,pathlen:1" \
+            -addext "keyUsage=critical,keyCertSign,cRLSign" \
+            -addext "subjectKeyIdentifier=hash" >/dev/null
+          FP=$(openssl x509 -in /tmp/raetia-pki/raetia-ca-root.pem \
+                 -noout -fingerprint -sha256 | awk -F= '{print $2}')
+          echo "fingerprint=$FP" >> "$GITHUB_OUTPUT"
+          echo "Root CA fingerprint: $FP"
+
+      - name: build service (debug, demo feature)
+        run: cargo build -p raetia-service --features demo
+
+      - name: start service
+        env:
+          BIND: 127.0.0.1:8080
+          DATABASE_URL: postgres://raetia:raetia@127.0.0.1:5432/raetia
+          OPENBAO_ADDR: http://127.0.0.1:8200
+          OPENBAO_TOKEN: root
+          RAETIA_WRITE_KEY: ci-pr-smoke-key-do-not-use
+          RAETIA_CA_PATH: /tmp/raetia-pki/raetia-ca-root.pem
+          RUST_LOG: info,raetia_service=debug
+        run: |
+          nohup target/debug/raetia-service > /tmp/service.log 2>&1 &
+          echo $! > /tmp/svc.pid
+          # Wait up to 30s for /health to report db:true. That means
+          # migrations have completed (they run before axum binds).
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:8080/health \
+                 | jq -e '.db == true' >/dev/null 2>&1; then
+              echo "service healthy"
+              break
+            fi
+            sleep 1
+          done
+          if ! curl -sf http://127.0.0.1:8080/health \
+                 | jq -e '.db == true' >/dev/null 2>&1; then
+            echo "::error::service did not come up healthy within 30s"
+            tail -200 /tmp/service.log
+            exit 1
+          fi
+
+      # The sentinel tenant on the live VPS is pre-provisioned by hand; here
+      # we recreate it in-process so smoke.sh has its SMOKE_TENANT_ID and
+      # SMOKE_KEY_ID. Tenant creation hits GLEIF for the LEI — GitHub
+      # runners have egress to api.gleif.org, so this works.
+      - name: provision sentinel tenant + key
+        id: sentinel
+        env:
+          API: http://127.0.0.1:8080
+          KEY: ci-pr-smoke-key-do-not-use
+        run: |
+          set -euo pipefail
+          LEI="5493007HIVTX6SY6XD66"   # Novartis AG — matches scripts/smoke-bootstrap.sh default
+          tenant_resp=$(curl -sf -X POST "$API/v1/tenants" \
+            -H "X-Raetia-Key: $KEY" \
+            -H "Content-Type: application/json" \
+            -d "$(jq -cn --arg lei "$LEI" \
+                  '{display:"pr-smoke-sentinel", lei:$lei}')")
+          TID=$(echo "$tenant_resp" | jq -r '.tenant_id')
+          [ -n "$TID" ] && [ "$TID" != "null" ] \
+            || { echo "tenant create failed:"; echo "$tenant_resp"; exit 1; }
+
+          key_resp=$(curl -sf -X POST "$API/v1/keys" \
+            -H "X-Raetia-Key: $KEY" \
+            -H "Content-Type: application/json" \
+            -d "$(jq -cn --arg t "$TID" \
+                  '{tenant_id:$t, kty:"ed25519", purpose:"sign"}')")
+          KID=$(echo "$key_resp" | jq -r '.key_id')
+          [ -n "$KID" ] && [ "$KID" != "null" ] \
+            || { echo "key create failed:"; echo "$key_resp"; exit 1; }
+
+          echo "tenant_id=$TID" >> "$GITHUB_OUTPUT"
+          echo "key_id=$KID"    >> "$GITHUB_OUTPUT"
+          echo "sentinel ready: tenant=$TID key=$KID"
+
+      - name: run smoke tier-A against localhost
+        env:
+          SMOKE_URL: http://127.0.0.1:8080
+          SMOKE_WRITE_KEY: ci-pr-smoke-key-do-not-use
+          SMOKE_TENANT_ID: ${{ steps.sentinel.outputs.tenant_id }}
+          SMOKE_KEY_ID: ${{ steps.sentinel.outputs.key_id }}
+          # Pin step 9's /.well-known check against the CA we generated
+          # above, so a silent trust-anchor drift surfaces red.
+          SMOKE_CA_FINGERPRINT: ${{ steps.ca.outputs.fingerprint }}
+        run: bash scripts/smoke.sh
+
+      - name: dump logs on failure
+        if: failure()
+        run: |
+          echo "=== service log ==="
+          tail -300 /tmp/service.log 2>/dev/null || echo "(no service log)"
+          echo "=== openbao log ==="
+          docker logs openbao 2>&1 | tail -300 || echo "(no openbao log)"
+
   image:
     needs: [check, audit]
     if: github.ref == 'refs/heads/main' && github.event_name == 'push'
