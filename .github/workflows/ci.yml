@@ -218,6 +218,7 @@ jobs:
           SMOKE_WRITE_KEY:  ${{ secrets.SMOKE_WRITE_KEY }}
           SMOKE_TENANT_ID:  ${{ secrets.SMOKE_TENANT_ID }}
           SMOKE_KEY_ID:     ${{ secrets.SMOKE_KEY_ID }}
+          SMOKE_CA_FINGERPRINT:   ${{ secrets.SMOKE_CA_FINGERPRINT }}
         run: bash scripts/smoke.sh
 
   rollback:
