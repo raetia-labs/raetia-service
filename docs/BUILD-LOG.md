@@ -920,6 +920,188 @@ normal.
 
 ---
 
+### Session · PKI Stage 3A — `GET /.well-known/raetia-ca-root.pem`
+
+**What:** service-side half of task #6 — a public, cacheable trust-anchor
+discovery endpoint. The AIA/CDP URLs in every tenant cert we issue
+already point at `https://api.raetia.swiss/.well-known/raetia-ca-root.pem`
+(set in Stage 2A's `openbao-pki-init.sh`); now the URL resolves.
+
+**How:**
+
+1. `pki::RaetiaCa` gained a `from_pem_str(&str)` constructor, factored
+   out of `load_from_file`. Same parse path, no behavioural change —
+   lets `well_known` and its unit tests build a `RaetiaCa` without a
+   filesystem detour.
+
+2. `config::Config` gained `ca_cert_path: String`
+   (env: `RAETIA_CA_PATH`), defaulting to
+   `/opt/raetia-deploy/data/pki/raetia-ca-root.pem` — the path the
+   deploy repo's `ca-init.sh` writes to.
+
+3. `AppState` gained `ca: Option<Arc<RaetiaCa>>`. `main.rs` loads the
+   CA at startup via `RaetiaCa::load_from_file(cfg.ca_cert_path)`:
+
+   - `Ok` → logs the fingerprint at INFO.
+   - `Err` → logs at WARN with the path and error, state keeps
+     `ca = None`. The service still boots; sign/verify don't need the
+     CA. The route 503s with a JSON error until a correct CA file is
+     in place and the service is restarted.
+
+4. New `routes/well_known.rs` with a pure `render(Option<&RaetiaCa>)`
+   helper and a thin axum wrapper. Wired at `.route("/.well-known/
+   raetia-ca-root.pem", get(well_known::raetia_ca_root))`. Response
+   shape:
+
+   - 200 + `application/x-pem-file` body, the CA PEM.
+   - `Cache-Control: public, max-age=3600` — one hour, long enough
+     to be useful and short enough that an emergency rotation
+     (Phase B·H) propagates within the hour.
+   - `X-Raetia-CA-Fingerprint-SHA256: EE:…` — the same colon-uppercase
+     shape pilots pin, so a client can confirm its pin without
+     re-hashing the body.
+   - `ETag: "<fingerprint>"` so conditional GETs are free.
+   - 503 + `{"error":"raetia root CA not loaded on this instance"}`
+     when `state.ca == None`.
+
+5. Unit tests in the same file: `render(None)` 503 shape, `render(Some)`
+   headers + PEM body shape, fingerprint matches the known constant for
+   an embedded test CA. The test CA is an inline PEM + the fingerprint
+   openssl prints for it — no fixture file, no runtime key generation.
+
+6. `scripts/smoke.sh` step 9: `GET /.well-known/raetia-ca-root.pem` —
+   asserts PEM start/end markers, `Content-Type`, a public
+   `Cache-Control`, presence of the fingerprint header, and that the
+   served body hashes to the fingerprint in the header. If the
+   `SMOKE_CA_FINGERPRINT` env is set the check also pins against it
+   so a silent CA rotation shows up red in CI.
+
+**Non-goals (task #6 Stage 3B, next session):**
+
+- `raetiactl ca show` — fetch + print subject, fingerprint, validity.
+- `raetiactl key cert <key-id>` — GET `/v1/keys/<id>`, extract
+  `cert_pem`, print subject + SAN + validity.
+- `raetiactl verify --cert-file <path>` — verify a leaf cert chains to
+  our Root CA (fetched, or `--ca-file`).
+
+**Git:** `feat(pki): Phase B·E1a Stage 3A — /.well-known/raetia-ca-root.pem + smoke step`.
+
+**Lesson:** the pure `render(Option<&RaetiaCa>) -> Response` split is
+the right shape whenever a route handler has both a 503-ish degraded
+branch and a 2xx branch — unit-testable without a `PgPool` mock, and
+the axum wrapper collapses to a single line.
+
+**Side effect:** CI deploys that don't yet export `SMOKE_CA_FINGERPRINT`
+still run step 9 — it just skips the pin check. Add the secret
+(Settings → Actions → secrets: `SMOKE_CA_FINGERPRINT =
+E5:EC:14:29:7C:6E:8F:1B:E5:13:F8:C5:9A:C3:EC:23:5F:F1:E5:4F:25:9F:1F:14:94:72:5F:EB:B8:7B:95:88`)
+and the pin check turns on retroactively.
+
+---
+
+### Session · PR integration smoke (CI job `pr-smoke`)
+
+**What:** every pull request now spins the entire stack up on GitHub's
+own runner VM — Postgres + OpenBao + the service built from the PR's
+HEAD — and runs `scripts/smoke.sh` against `http://127.0.0.1:8080`
+before CI reports green. GitHub provisions the VM for the job and
+destroys it on exit; no external infra, no persistent box, no cost per
+PR beyond runner minutes.
+
+**How:** new `pr-smoke` job in `.github/workflows/ci.yml`, gated on
+`if: github.event_name == 'pull_request'` so `push`-to-main stays on
+the production deploy-and-smoke-the-VPS path.
+
+Topology inside the job:
+
+- Postgres via GitHub Actions `services:` (postgres:16-alpine, mapped
+  to localhost:5432 with a pg_isready healthcheck).
+- OpenBao via `docker run openbao/openbao server -dev
+  -dev-root-token-id=root -dev-listen-address=0.0.0.0:8200`. `services:`
+  can't override the container command cleanly, so we drive it with
+  `docker run`. Dev mode comes up unsealed with a known root token —
+  perfect for a throwaway test; never used outside CI.
+- A throwaway Ed25519 Root CA generated with `openssl` into
+  `/tmp/raetia-pki/raetia-ca-root.pem`. Same shape as
+  `raetia-deploy/scripts/ca-init.sh` produces on the VPS, so the
+  service's `RaetiaCa::load_from_file` parse + fingerprint path runs
+  the same code.
+- Service built with `cargo build -p raetia-service --features demo`
+  (debug, faster than release; still gets us the `/v1/demo/*` path
+  smoke step 7 exercises), started via `nohup ... &`, pointed at the
+  three above through env.
+- A sentinel tenant + key created in-process via `POST /v1/tenants`
+  (Novartis AG LEI, same as `scripts/smoke-bootstrap.sh` default) and
+  `POST /v1/keys`, their UUIDs exported as step outputs.
+- `scripts/smoke.sh` run with `SMOKE_URL=http://127.0.0.1:8080`,
+  `SMOKE_TENANT_ID`, `SMOKE_KEY_ID` from the sentinel step,
+  `SMOKE_CA_FINGERPRINT` from the generated CA step — so Stage 3A's
+  step 9 pin check is on in CI from day one.
+
+On failure, a trailing step dumps the last 300 lines of the service
+and openbao logs so the diagnosis doesn't require a re-run.
+
+**Non-goals:** Caddy config, Let's Encrypt, DNS, the real GHCR image
+flow and cosign verification. All of those still live on the
+push-to-main `smoke` job that hits the live VPS post-deploy.
+OpenCorporates (smoke step 8) is skipped automatically when no API
+key is configured — fine for CI.
+
+**Lesson:** GitHub's runner itself IS the disposable VM people usually
+reach for Hetzner/DigitalOcean APIs to build. For an integration test
+that doesn't need TLS + DNS, you don't need external infra at all —
+you just need to stand the stack up on `localhost`.
+
+**Side effect:** `pr-smoke` adds ~2–3 min to PR CI. Trade-off accepted:
+`check` catches compilation + unit tests, `pr-smoke` catches the real
+HTTP + Postgres + OpenBao + migration + `/.well-known` surface before
+merge. The two jobs together are the PR gate; `audit` runs alongside.
+
+**Git:** `ci: pr-smoke job — full stack on runner + smoke.sh against localhost`.
+
+---
+
+### Session · deployment runbook (`docs/DEPLOY.md`)
+
+**What:** operator runbook for the live VPS. Chronological — the
+exact commands we ran to go from a bare Infomaniak VPS Lite to
+`demo.raetia.swiss` live, section by section, with the current state
+of the box as the lead so day-one operators know what they're looking
+at before they read the history.
+
+**How:** stitched together from `raetia-deploy/README.md`,
+`bootstrap/00_system.sh`, the OpenBao scripts (`openbao-init`,
+`-unseal`, `-provision`, `-pki-init`), `scripts/ca-init.sh`,
+`scripts/openbao-service-policy.hcl`, `caddy/Caddyfile` +
+`caddy/sites.d/demo.raetia.swiss.caddy`, the two demo bootstrap
+scripts, `.github/workflows/deploy.yml`, and the three ops-incident
+entries in this log. Nothing reverse-engineered — every command is
+one that either ran on the live host or lives in the deploy repo.
+
+Structure: (1) current-state inventory as the top section so a new
+operator sees the destination before the journey; (2) chronological
+walkthrough from fresh VPS to demo live, 11 numbered steps; (3) day-
+to-day ops (ship a version, unseal after reboot, rotate tokens, add
+a demo viewer, demo-site edits, backups); (4) three known gotchas
+distilled from Incidents 1–3 earlier in this log; (5) a
+where-things-live quick-reference table; (6) Phase B → Phase C
+migration notes for the deploy side.
+
+ARCHITECTURE.md got a one-line pointer to the new doc at the top.
+
+**Lesson:** the deployment history was spread across six files in
+two repos plus three incident reports in this log. The runbook makes
+the box legible at a glance — any future operator (including me on a
+Monday morning) can find the one command they need without archaeology.
+
+**Side effect:** the Caddyfile stash-dance for per-host bcrypt hashes
+is now documented explicitly as a Phase A choice with a Phase B exit
+plan, which it should have been from the start.
+
+**Git:** `docs: VPS deployment runbook`.
+
+---
+
 ## Current status (end of today)
 
 - Phase A: **shipped**, running at `api.raetia.swiss`.
@@ -928,6 +1110,8 @@ normal.
 - Phase B · E1a Stage 2B: **shipped** (Rust CSR + sign-csr primitives).
 - Phase B · E1a Stage 2C: **shipped** (certs issued on POST /v1/keys +
   one-shot startup backfill).
+- Phase B · E1a Stage 3A: **shipped** (`GET /.well-known/raetia-ca-root.pem`
+  with fingerprint header, smoke step 9).
 - Demo at `demo.raetia.swiss`: **live**, password-gated, `noindex`,
   four scenarios, per-user sandboxes, inspector, GLEIF modal,
   counterparty receiver modal.
@@ -940,7 +1124,7 @@ normal.
 
 | # | Task | Status |
 | --- | --- | --- |
-| #6 | `/.well-known/raetia-ca-root.pem` + `raetiactl ca show` / `raetiactl key cert <id>` | Next session |
+| #6 (Stage 3B) | `raetiactl ca show` / `raetiactl key cert <id>` / `raetiactl verify --cert-file` | Next session |
 | #7 | Demo UI cert viewer + chain-verify step in counterparty modal | After #6 |
 | #8 | Smoke extension for certs + `docs/eidas/pki.md` writeup | After #6 |
 | #2 | Track N · N1 — NGSI-LD envelope on `POST /v1/sign` | After Phase B·E1a |

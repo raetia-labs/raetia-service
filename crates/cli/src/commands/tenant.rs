@@ -52,19 +52,17 @@ async fn create(a: TenantCreateArgs, client: &Client, out: Format) -> Result<()>
         Format::Table => {
             let mut t = output::table(&["field", "value"]);
             if let Some(obj) = resp.as_object() {
-                for key in [
-                    "tenant_id",
-                    "display",
-                    "lei",
-                    "p_lei",
-                ] {
+                for key in ["tenant_id", "display", "lei", "p_lei"] {
                     if let Some(v) = obj.get(key) {
                         t.add_row(vec![key.to_string(), scalar(v)]);
                     }
                 }
                 if let Some(g) = obj.get("gleif") {
                     t.add_row(vec!["gleif.legal_name".into(), scalar(&g["legal_name"])]);
-                    t.add_row(vec!["gleif.status".into(), scalar(&g["registration_status"])]);
+                    t.add_row(vec![
+                        "gleif.status".into(),
+                        scalar(&g["registration_status"]),
+                    ]);
                 }
                 if let Some(o) = obj.get("opencorporates") {
                     t.add_row(vec!["oc.legal_name".into(), scalar(&o["legal_name"])]);

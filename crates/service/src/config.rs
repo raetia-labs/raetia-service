@@ -22,6 +22,10 @@ pub struct Config {
     pub write_key: Option<String>,
     pub max_body_bytes: usize,
     pub request_timeout_secs: u64,
+    /// Path to the Raetia Root CA PEM — served at
+    /// `GET /.well-known/raetia-ca-root.pem`. Defaults to the on-VPS
+    /// path produced by `raetia-deploy/scripts/ca-init.sh`.
+    pub ca_cert_path: String,
 }
 
 fn var(key: &str) -> Option<String> {
@@ -48,6 +52,8 @@ impl Config {
             request_timeout_secs: var("REQUEST_TIMEOUT_SECS")
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(10),
+            ca_cert_path: var("RAETIA_CA_PATH")
+                .unwrap_or_else(|| "/opt/raetia-deploy/data/pki/raetia-ca-root.pem".into()),
         })
     }
 }

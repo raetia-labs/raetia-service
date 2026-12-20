@@ -48,26 +48,33 @@ pub struct RaetiaCa {
 
 impl RaetiaCa {
     pub fn load_default() -> Result<Self> {
-        Self::load_from_file(Path::new(
-            "/opt/raetia-deploy/data/pki/raetia-ca-root.pem",
-        ))
+        Self::load_from_file(Path::new("/opt/raetia-deploy/data/pki/raetia-ca-root.pem"))
     }
 
     pub fn load_from_file(cert_path: &Path) -> Result<Self> {
-        let cert_pem = fs::read_to_string(cert_path).with_context(|| {
-            format!("reading Raetia Root CA cert at {}", cert_path.display())
-        })?;
+        let cert_pem = fs::read_to_string(cert_path)
+            .with_context(|| format!("reading Raetia Root CA cert at {}", cert_path.display()))?;
+        Self::from_pem_str(&cert_pem)
+    }
+
+    /// Construct from a PEM string already in memory. The parse path is
+    /// identical to `load_from_file`; split out so routes and tests can
+    /// build a `RaetiaCa` without a filesystem detour.
+    pub fn from_pem_str(cert_pem: &str) -> Result<Self> {
         let (_, pem) = parse_x509_pem(cert_pem.as_bytes())
             .map_err(|e| anyhow!("Raetia Root CA cert does not parse: {e}"))?;
         let cert_der = pem.contents.clone();
         // Sanity-check the DER too.
         let (_, _) = X509Certificate::from_der(&cert_der)
             .map_err(|e| anyhow!("Raetia Root CA DER does not parse: {e}"))?;
-        Ok(Self { cert_pem, cert_der })
+        Ok(Self {
+            cert_pem: cert_pem.to_string(),
+            cert_der,
+        })
     }
 
     /// PEM text of the CA cert (safe to publish — this is what
-    /// `GET /.well-known/raetia-ca-root.pem` will serve in task #5).
+    /// `GET /.well-known/raetia-ca-root.pem` serves).
     pub fn root_cert_pem(&self) -> &str {
         &self.cert_pem
     }
@@ -98,15 +105,25 @@ pub struct TrustAnchors {
 #[derive(Clone)]
 struct Anchor {
     id: String,
+    /// Kept for round-tripping — the on-disk form the operator loaded.
+    /// Verification itself uses `cert_der`. Read by task #7 (demo UI
+    /// cert viewer) which surfaces the anchor PEM alongside the leaf.
+    #[allow(dead_code)]
     cert_pem: String,
     cert_der: Vec<u8>,
 }
 
 impl TrustAnchors {
     pub fn empty() -> Self {
-        Self { anchors: Vec::new() }
+        Self {
+            anchors: Vec::new(),
+        }
     }
 
+    /// Phase B·E1a Stage 1 constructor — first caller lands in task #7
+    /// (demo UI chain-verify step), which needs a one-anchor set to
+    /// validate presented tenant certs against the Raetia Root.
+    #[allow(dead_code)]
     pub fn with_raetia_root(ca: &RaetiaCa) -> Result<Self> {
         let mut t = Self::empty();
         t.add_pem("raetia-root", ca.root_cert_pem())?;
@@ -144,8 +161,8 @@ impl TrustAnchors {
     ///   * Name-constraints / policy-constraints enforcement
     ///   * Path-length constraint checks for intermediate CAs
     pub fn verify_tenant_cert(&self, cert_pem: &str) -> Result<VerifiedCert> {
-        let (_, pem) = parse_x509_pem(cert_pem.as_bytes())
-            .map_err(|e| anyhow!("tenant cert pem: {e}"))?;
+        let (_, pem) =
+            parse_x509_pem(cert_pem.as_bytes()).map_err(|e| anyhow!("tenant cert pem: {e}"))?;
         let (_, cert) = X509Certificate::from_der(&pem.contents)
             .map_err(|e| anyhow!("tenant cert der: {e}"))?;
 
@@ -188,7 +205,12 @@ impl TrustAnchors {
     }
 }
 
-/// Snapshot of the identity bound into a tenant cert.
+/// Snapshot of the identity bound into a tenant cert. Produced by
+/// `TrustAnchors::verify_tenant_cert`. Fields are read by task #7 (the
+/// demo UI's cert viewer modal) and task #8 (the smoke cert-chain
+/// extension); the Stage 3A service binary does not consume them yet,
+/// so clippy flags them as dead until those tasks land.
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct VerifiedCert {
     pub anchor_id: String,
@@ -274,8 +296,8 @@ mod tests {
 #[derive(Debug, Clone)]
 pub struct TenantCsrIdentity {
     pub legal_name: String,
-    pub country: String,           // ISO 3166-1 alpha-2
-    pub lei: Option<String>,       // GLEIF LEI (20-char alphanumeric)
+    pub country: String,     // ISO 3166-1 alpha-2
+    pub lei: Option<String>, // GLEIF LEI (20-char alphanumeric)
     /// Raw 32-byte Ed25519 public key (the x from the OpenBao transit
     /// response, base64-decoded by the caller).
     pub ed25519_public_key: [u8; 32],
@@ -295,13 +317,14 @@ pub fn build_tenant_tbs(id: &TenantCsrIdentity) -> Result<Vec<u8>> {
 
     // Standard X.500 OIDs. We parse via string so a const-oid version
     // bump that renames its named constants doesn't break the build.
-    let oid_cn: const_oid::ObjectIdentifier = "2.5.4.3".parse()
-        .map_err(|e| anyhow!("CN oid: {e:?}"))?;
-    let oid_o: const_oid::ObjectIdentifier = "2.5.4.10".parse()
-        .map_err(|e| anyhow!("O oid: {e:?}"))?;
-    let oid_c: const_oid::ObjectIdentifier = "2.5.4.6".parse()
-        .map_err(|e| anyhow!("C oid: {e:?}"))?;
-    let oid_org_id: const_oid::ObjectIdentifier = "2.5.4.97".parse()
+    let oid_cn: const_oid::ObjectIdentifier =
+        "2.5.4.3".parse().map_err(|e| anyhow!("CN oid: {e:?}"))?;
+    let oid_o: const_oid::ObjectIdentifier =
+        "2.5.4.10".parse().map_err(|e| anyhow!("O oid: {e:?}"))?;
+    let oid_c: const_oid::ObjectIdentifier =
+        "2.5.4.6".parse().map_err(|e| anyhow!("C oid: {e:?}"))?;
+    let oid_org_id: const_oid::ObjectIdentifier = "2.5.4.97"
+        .parse()
         .map_err(|e| anyhow!("organizationIdentifier oid: {e:?}"))?;
 
     // --- 1. Build the subject Name = SEQUENCE of RDNs --------------------
@@ -311,12 +334,13 @@ pub fn build_tenant_tbs(id: &TenantCsrIdentity) -> Result<Vec<u8>> {
 
     let push_rdn = |rdns: &mut Vec<RelativeDistinguishedName>,
                     oid: const_oid::ObjectIdentifier,
-                    value: &str| -> Result<()> {
+                    value: &str|
+     -> Result<()> {
         let v = AttributeValue::new(der::Tag::Utf8String, value.as_bytes())
             .map_err(|e| anyhow!("rdn value encode: {e}"))?;
         let atv = AttributeTypeAndValue { oid, value: v };
-        let set: SetOfVec<AttributeTypeAndValue> = SetOfVec::try_from(vec![atv])
-            .map_err(|e| anyhow!("rdn set build: {e}"))?;
+        let set: SetOfVec<AttributeTypeAndValue> =
+            SetOfVec::try_from(vec![atv]).map_err(|e| anyhow!("rdn set build: {e}"))?;
         rdns.push(RelativeDistinguishedName(set));
         Ok(())
     };
@@ -325,8 +349,8 @@ pub fn build_tenant_tbs(id: &TenantCsrIdentity) -> Result<Vec<u8>> {
     // OpenBao's role template re-orders but encoding order is what gets
     // signed, so keep it stable.
     push_rdn(&mut rdns, oid_cn, &id.legal_name)?;
-    push_rdn(&mut rdns, oid_o,  &id.legal_name)?;
-    push_rdn(&mut rdns, oid_c,  &id.country)?;
+    push_rdn(&mut rdns, oid_o, &id.legal_name)?;
+    push_rdn(&mut rdns, oid_c, &id.country)?;
     if let Some(lei) = &id.lei {
         // ETSI EN 319 412-1: organizationIdentifier = "LEIXG-<LEI>"
         let value = format!("LEIXG-{lei}");
@@ -338,7 +362,8 @@ pub fn build_tenant_tbs(id: &TenantCsrIdentity) -> Result<Vec<u8>> {
     let subject: Name = RdnSequence(rdns);
 
     // --- 2. Build SubjectPublicKeyInfo for Ed25519 -----------------------
-    let ed25519_oid: const_oid::ObjectIdentifier = "1.3.101.112".parse()
+    let ed25519_oid: const_oid::ObjectIdentifier = "1.3.101.112"
+        .parse()
         .map_err(|e| anyhow!("ed25519 OID parse: {e:?}"))?;
     let alg = AlgorithmIdentifierOwned {
         oid: ed25519_oid,
@@ -359,7 +384,8 @@ pub fn build_tenant_tbs(id: &TenantCsrIdentity) -> Result<Vec<u8>> {
     };
 
     // --- 4. DER-encode ----------------------------------------------------
-    info.to_der().map_err(|e| anyhow!("CertReqInfo encode: {e}"))
+    info.to_der()
+        .map_err(|e| anyhow!("CertReqInfo encode: {e}"))
 }
 
 /// Given the DER-encoded CertReqInfo (from `build_tenant_tbs`) and the raw
@@ -370,18 +396,18 @@ pub fn assemble_tenant_csr(tbs_der: &[u8], signature: &[u8]) -> Result<String> {
     use spki::AlgorithmIdentifierOwned;
     use x509_cert::request::{CertReq, CertReqInfo};
 
-    let info = CertReqInfo::from_der(tbs_der)
-        .map_err(|e| anyhow!("re-decode TBS: {e}"))?;
+    let info = CertReqInfo::from_der(tbs_der).map_err(|e| anyhow!("re-decode TBS: {e}"))?;
 
-    let ed25519_oid: const_oid::ObjectIdentifier = "1.3.101.112".parse()
+    let ed25519_oid: const_oid::ObjectIdentifier = "1.3.101.112"
+        .parse()
         .map_err(|e| anyhow!("ed25519 OID parse: {e:?}"))?;
     let algorithm = AlgorithmIdentifierOwned {
         oid: ed25519_oid,
         parameters: None,
     };
 
-    let sig_bits = BitString::from_bytes(signature)
-        .map_err(|e| anyhow!("signature bitstring: {e}"))?;
+    let sig_bits =
+        BitString::from_bytes(signature).map_err(|e| anyhow!("signature bitstring: {e}"))?;
 
     let req = CertReq {
         info,
@@ -450,7 +476,10 @@ mod csr_tests {
         id.lei = None;
         let without = build_tenant_tbs(&id).unwrap();
         assert_ne!(with_lei, without);
-        assert!(without.len() < with_lei.len(), "no-LEI TBS should be shorter");
+        assert!(
+            without.len() < with_lei.len(),
+            "no-LEI TBS should be shorter"
+        );
     }
 }
 

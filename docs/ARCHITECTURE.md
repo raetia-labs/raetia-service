@@ -1,9 +1,13 @@
 # Raetia — architecture
 
-> As-built at the end of Phase B · E1a Stage 2B. Where the design points
+> As-built at the end of Phase B · E1a Stage 3A. Where the design points
 > ahead (Phase B · E3 vLEI, Phase C QTSP, etc.) the forward-looking piece
 > is marked explicitly so readers can tell what is live from what is
 > planned.
+>
+> Sibling docs: [`BUILD-LOG.md`](./BUILD-LOG.md) (session-by-session
+> history), [`DEPLOY.md`](./DEPLOY.md) (VPS runbook: what we ran on the
+> live host, in order, plus day-to-day ops and gotchas).
 
 ---
 
@@ -66,6 +70,7 @@ identity binding at tenant-creation time.
 | `routes/keys` | `POST /v1/keys` creates an Ed25519 key in OpenBao transit AND issues a tenant X.509 cert via `pki::issue_cert_for_key` (best-effort — a cert-issuance failure does not fail the key creation). `GET /v1/keys` lists and surfaces `cert_pem` / `cert_serial_hex` / `cert_not_after` / `cert_issuer_kind`. |
 | `routes/sign` | `POST /v1/sign`, `GET /v1/events`, `GET /v1/verify`. Sign appends a hash-chained event (see §4.3). |
 | `routes/verify_signature` | `POST /v1/verify-signature` — unauth, counterparty-facing, verifies a signature against a stored public key using `ed25519-dalek`. |
+| `routes/well_known` | `GET /.well-known/raetia-ca-root.pem` — unauth, cacheable, serves the Raetia Root CA with a SHA-256 fingerprint response header. Public trust-anchor discovery for pilots and tooling. |
 | `routes/demo` | `POST /v1/demo/sandbox/provision`, `POST /v1/demo/sandbox/reset`. Gated behind the `demo` Cargo feature. |
 | `auth.rs` | Middleware enforcing `X-Raetia-Key` on mutating methods. `verify-signature` is exempted. |
 | `openbao.rs` | Thin wrapper over `vaultrs` for transit; raw reqwest for `pki/sign/<role>`. |
@@ -428,6 +433,24 @@ shape for the endpoints we rely on today.)
   - Body: `{key_id, payload_b64, signature_b64}`
   - 200 → `{valid, reason?, key_id, tenant_id, public_key_b64, tenant_authority: {tenant_id, legal_name, lei, p_lei}}`
 
+### Trust-anchor discovery (public)
+
+- `GET /.well-known/raetia-ca-root.pem` (NO auth, cacheable)
+  - 200 → PEM body of the Raetia Root CA.
+  - `Content-Type: application/x-pem-file`.
+  - `Cache-Control: public, max-age=3600`.
+  - `X-Raetia-CA-Fingerprint-SHA256: EE:…` — colon-separated uppercase
+    SHA-256 of the CA's DER bytes. Callers that pin the fingerprint can
+    skip hashing the body.
+  - `ETag: "<fingerprint>"` so conditional GETs are free.
+  - 503 → `{"error":"raetia root CA not loaded on this instance"}` if
+    the service started without a readable CA file (operator issue;
+    not a transient error).
+  - Source of truth: the CA at `config.ca_cert_path` (defaults to
+    `/opt/raetia-deploy/data/pki/raetia-ca-root.pem`), loaded once at
+    startup. Phase C switches to OpenBao's `pki/ca/pem` with the
+    on-disk file as fallback; the fingerprint stays the same.
+
 ### Demo (feature-gated)
 
 - `POST /v1/demo/sandbox/provision`
@@ -579,10 +602,12 @@ the signer's Ed25519 public key.
 
 - **Phase A** — PoC. Done.
 - **Phase B · E1a** — self-operated CA + tenant X.509 certs (ETSI
-  subject). Stages 1, 2A, 2B, 2C all shipped. Remaining: task #6
-  (`/.well-known/raetia-ca-root.pem` + `raetiactl ca show` +
-  `raetiactl key cert <id>`), task #7 (demo UI cert viewer + "verify
-  cert chain" step in the counterparty-receiver modal), task #8
+  subject). Stages 1, 2A, 2B, 2C shipped. Stage 3A (service side of
+  task #6) shipped: `GET /.well-known/raetia-ca-root.pem` with
+  fingerprint header + smoke check. Remaining: Stage 3B
+  (`raetiactl ca show` / `raetiactl key cert <id>` /
+  `raetiactl verify --cert-file`), task #7 (demo UI cert viewer +
+  chain-verify step in the counterparty-receiver modal), task #8
   (smoke extension for cert + `docs/eidas/pki.md`).
 - **Phase B · E2** — RFC 3161 qualified timestamps from a QTSP (Swisscom
   Trust Services likely). Each sign event gets a TSA token; signatures

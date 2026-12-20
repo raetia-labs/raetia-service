@@ -22,9 +22,7 @@ use axum::{middleware, Router};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
-use tower_http::{
-    limit::RequestBodyLimitLayer, timeout::TimeoutLayer, trace::TraceLayer,
-};
+use tower_http::{limit::RequestBodyLimitLayer, timeout::TimeoutLayer, trace::TraceLayer};
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
@@ -39,6 +37,12 @@ pub struct AppState {
     pub gleif: Arc<GleifClient>,
     pub opencorporates: Arc<OpenCorporatesClient>,
     pub openbao: Arc<OpenBao>,
+    /// Raetia Root CA loaded at startup from `config.ca_cert_path`.
+    /// `None` if the file was missing or unparseable — the service still
+    /// boots (verify and sign don't need it), but
+    /// `GET /.well-known/raetia-ca-root.pem` will return 503 until the
+    /// CA file is available and the service is restarted.
+    pub ca: Option<Arc<crate::pki::RaetiaCa>>,
 }
 
 #[tokio::main]
@@ -63,9 +67,7 @@ async fn main() -> anyhow::Result<()> {
     info!(bind = %cfg.bind_address, "starting Raetia service");
 
     if cfg.write_key.is_none() {
-        tracing::warn!(
-            "RAETIA_WRITE_KEY is not set — write endpoints will refuse ALL requests"
-        );
+        tracing::warn!("RAETIA_WRITE_KEY is not set — write endpoints will refuse ALL requests");
     }
 
     // Postgres pool
@@ -82,8 +84,9 @@ async fn main() -> anyhow::Result<()> {
 
     // Identity clients (shared, connection-pooled).
     let gleif = Arc::new(GleifClient::new()?);
-    let opencorporates =
-        Arc::new(OpenCorporatesClient::new(cfg.opencorporates_api_key.clone())?);
+    let opencorporates = Arc::new(OpenCorporatesClient::new(
+        cfg.opencorporates_api_key.clone(),
+    )?);
     info!("identity clients ready");
 
     // OpenBao client + transit engine mount.
@@ -98,12 +101,36 @@ async fn main() -> anyhow::Result<()> {
         .context("could not mount OpenBao transit engine")?;
     info!("openbao transit engine ready");
 
+    // Raetia Root CA — the trust anchor served at
+    // /.well-known/raetia-ca-root.pem. Non-fatal if missing: the service
+    // still runs for signing/verification; the well-known endpoint 503s
+    // until the CA file is in place.
+    let ca = match crate::pki::RaetiaCa::load_from_file(std::path::Path::new(&cfg.ca_cert_path)) {
+        Ok(ca) => {
+            info!(
+                path = %cfg.ca_cert_path,
+                fingerprint = %ca.fingerprint_sha256(),
+                "Raetia Root CA loaded"
+            );
+            Some(Arc::new(ca))
+        }
+        Err(e) => {
+            tracing::warn!(
+                path = %cfg.ca_cert_path,
+                error = %e,
+                "Raetia Root CA not loaded; /.well-known/raetia-ca-root.pem will 503"
+            );
+            None
+        }
+    };
+
     let state = AppState {
         db,
         config: cfg.clone(),
         gleif,
         opencorporates,
         openbao,
+        ca,
     };
 
     // One-time backfill: for any tenant that lacks a legal_name (because it
@@ -168,11 +195,12 @@ async fn backfill_legal_names(state: &AppState) {
     for (tenant_id, lei) in rows {
         match state.gleif.lookup(&lei).await {
             Ok(rec) => {
-                if let Err(e) = sqlx::query("UPDATE tenants SET legal_name = $1 WHERE tenant_id = $2")
-                    .bind(&rec.legal_name)
-                    .bind(tenant_id)
-                    .execute(&state.db)
-                    .await
+                if let Err(e) =
+                    sqlx::query("UPDATE tenants SET legal_name = $1 WHERE tenant_id = $2")
+                        .bind(&rec.legal_name)
+                        .bind(tenant_id)
+                        .execute(&state.db)
+                        .await
                 {
                     tracing::warn!(%tenant_id, lei = %lei, error = ?e, "legal_name backfill UPDATE failed");
                 } else {
@@ -230,12 +258,10 @@ async fn backfill_tenant_certs(state: &AppState) {
     for r in rows {
         // Pull the tenant identity + the Ed25519 pubkey (base64 "x" in the JWK).
         let tenant_info: Result<(String, Option<String>, serde_json::Value), _> =
-            sqlx::query_as(
-                "SELECT legal_name, v_lei, metadata FROM tenants WHERE tenant_id = $1",
-            )
-            .bind(r.tenant_id)
-            .fetch_one(&state.db)
-            .await;
+            sqlx::query_as("SELECT legal_name, v_lei, metadata FROM tenants WHERE tenant_id = $1")
+                .bind(r.tenant_id)
+                .fetch_one(&state.db)
+                .await;
         let (legal_name, v_lei, metadata) = match tenant_info {
             Ok(t) => t,
             Err(e) => {

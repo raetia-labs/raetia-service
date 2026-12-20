@@ -95,6 +95,7 @@ pub async fn verify(
     Json(req): Json<VerifyRequest>,
 ) -> Result<Json<VerifyResponse>, VerifyError> {
     // Load key + tenant metadata.
+    #[allow(clippy::type_complexity)]
     let row: Option<(
         Uuid,
         Uuid,

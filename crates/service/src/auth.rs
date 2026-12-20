@@ -32,16 +32,13 @@ pub async fn require_write_key(
     next: Next,
 ) -> Response {
     // Only guard mutating methods.
-    if matches!(
-        *req.method(),
-        Method::GET | Method::HEAD | Method::OPTIONS
-    ) {
+    if matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) {
         return next.run(req).await;
     }
 
     // Public verify endpoints: no key required.
     let path = req.uri().path();
-    if PUBLIC_POST_PATHS.iter().any(|p| *p == path) {
+    if PUBLIC_POST_PATHS.contains(&path) {
         return next.run(req).await;
     }
 
@@ -49,7 +46,10 @@ pub async fn require_write_key(
         Some(k) if !k.is_empty() => k,
         _ => {
             tracing::error!("RAETIA_WRITE_KEY not set; refusing all writes");
-            return reject(StatusCode::SERVICE_UNAVAILABLE, "server write key not configured");
+            return reject(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "server write key not configured",
+            );
         }
     };
 
