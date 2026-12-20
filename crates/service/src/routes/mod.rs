@@ -12,6 +12,7 @@ mod keys;
 mod sign;
 mod tenants;
 mod verify_signature;
+mod well_known;
 
 use crate::AppState;
 use axum::{
@@ -29,7 +30,11 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/sign", post(sign::create))
         .route("/v1/events", get(sign::list))
         .route("/v1/verify", get(sign::verify))
-        .route("/v1/verify-signature", post(verify_signature::verify));
+        .route("/v1/verify-signature", post(verify_signature::verify))
+        .route(
+            "/.well-known/raetia-ca-root.pem",
+            get(well_known::raetia_ca_root),
+        );
 
     #[cfg(feature = "demo")]
     {

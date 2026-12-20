@@ -53,7 +53,10 @@ async fn lookup(lei: &str, out: Format) -> Result<()> {
             let entity = attrs.get("entity");
             let registration = attrs.get("registration");
             if let Some(e) = entity {
-                t.add_row(vec!["legal_name".into(), string_of(&e["legalName"]["name"])]);
+                t.add_row(vec![
+                    "legal_name".into(),
+                    string_of(&e["legalName"]["name"]),
+                ]);
                 t.add_row(vec!["jurisdiction".into(), string_of(&e["jurisdiction"])]);
                 t.add_row(vec!["status".into(), string_of(&e["status"])]);
                 if let Some(addr) = e.get("legalAddress") {
@@ -62,14 +65,8 @@ async fn lookup(lei: &str, out: Format) -> Result<()> {
                 }
             }
             if let Some(r) = registration {
-                t.add_row(vec![
-                    "registration_status".into(),
-                    string_of(&r["status"]),
-                ]);
-                t.add_row(vec![
-                    "last_update".into(),
-                    string_of(&r["lastUpdateDate"]),
-                ]);
+                t.add_row(vec!["registration_status".into(), string_of(&r["status"])]);
+                t.add_row(vec!["last_update".into(), string_of(&r["lastUpdateDate"])]);
                 t.add_row(vec![
                     "next_renewal".into(),
                     string_of(&r["nextRenewalDate"]),

@@ -33,7 +33,13 @@ async fn list(
         Format::Json => output::emit(out, &rows)?,
         Format::Table => {
             let mut t = output::table(&[
-                "seq", "time", "actor", "action", "object", "result", "hash (short)",
+                "seq",
+                "time",
+                "actor",
+                "action",
+                "object",
+                "result",
+                "hash (short)",
             ]);
             for row in &rows {
                 t.add_row(vec![

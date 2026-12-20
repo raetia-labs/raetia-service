@@ -63,15 +63,21 @@ impl axum::response::IntoResponse for TenantError {
         let (status, msg) = match &self {
             TenantError::NoAuthority
             | TenantError::InvalidLei
-            | TenantError::AuthorityDisagreement { .. } => (StatusCode::BAD_REQUEST, self.to_string()),
+            | TenantError::AuthorityDisagreement { .. } => {
+                (StatusCode::BAD_REQUEST, self.to_string())
+            }
 
             TenantError::Gleif(GleifError::NotFound(_))
-            | TenantError::Gleif(GleifError::NotIssued(_)) => (StatusCode::BAD_REQUEST, self.to_string()),
+            | TenantError::Gleif(GleifError::NotIssued(_)) => {
+                (StatusCode::BAD_REQUEST, self.to_string())
+            }
             TenantError::Gleif(_) => (StatusCode::BAD_GATEWAY, self.to_string()),
 
             TenantError::Oc(OcError::NotFound { .. })
             | TenantError::Oc(OcError::NotActive(_))
-            | TenantError::Oc(OcError::InvalidRef(_)) => (StatusCode::BAD_REQUEST, self.to_string()),
+            | TenantError::Oc(OcError::InvalidRef(_)) => {
+                (StatusCode::BAD_REQUEST, self.to_string())
+            }
             TenantError::Oc(_) => (StatusCode::BAD_GATEWAY, self.to_string()),
 
             TenantError::AlreadyExists => (StatusCode::CONFLICT, self.to_string()),
@@ -231,11 +237,10 @@ pub struct TenantSummary {
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
-pub async fn list(
-    State(state): State<AppState>,
-) -> Result<Json<Vec<TenantSummary>>, TenantError> {
+pub async fn list(State(state): State<AppState>) -> Result<Json<Vec<TenantSummary>>, TenantError> {
     // Default listing excludes sandboxes (per-user demo scratch tenants).
     // A dedicated admin endpoint can surface those when we need them.
+    #[allow(clippy::type_complexity)]
     let rows: Vec<(
         Uuid,
         Option<String>,
@@ -254,13 +259,15 @@ pub async fn list(
 
     Ok(Json(
         rows.into_iter()
-            .map(|(tenant_id, p_lei, v_lei, display, created_at)| TenantSummary {
-                tenant_id,
-                display,
-                lei: v_lei,
-                p_lei,
-                created_at,
-            })
+            .map(
+                |(tenant_id, p_lei, v_lei, display, created_at)| TenantSummary {
+                    tenant_id,
+                    display,
+                    lei: v_lei,
+                    p_lei,
+                    created_at,
+                },
+            )
             .collect(),
     ))
 }
@@ -303,11 +310,14 @@ mod tests {
     fn normalise_strips_corporate_suffixes() {
         // Legal-name match after suffix normalisation: GLEIF vs OC can disagree
         // on trailing suffixes while naming the same entity.
-        assert_eq!(normalise_name("Novartis AG"),      normalise_name("NOVARTIS AG"));
-        assert_eq!(normalise_name("Lonza Group AG"),   normalise_name("LONZA GROUP AG"));
-        assert_eq!(normalise_name("Clariant AG"),      normalise_name("CLARIANT"));
-        assert_eq!(normalise_name("Example Ltd."),     normalise_name("EXAMPLE"));
-        assert_eq!(normalise_name("Example GmbH"),     normalise_name("EXAMPLE"));
+        assert_eq!(normalise_name("Novartis AG"), normalise_name("NOVARTIS AG"));
+        assert_eq!(
+            normalise_name("Lonza Group AG"),
+            normalise_name("LONZA GROUP AG")
+        );
+        assert_eq!(normalise_name("Clariant AG"), normalise_name("CLARIANT"));
+        assert_eq!(normalise_name("Example Ltd."), normalise_name("EXAMPLE"));
+        assert_eq!(normalise_name("Example GmbH"), normalise_name("EXAMPLE"));
     }
 
     #[test]
@@ -315,11 +325,17 @@ mod tests {
         // Whitespace, dots, commas — all stripped by the final alphanumeric
         // filter. Doesn't apply to suffix detection, which is string-exact
         // against a fixed list.
-        assert_eq!(normalise_name("Example, Inc."),    normalise_name("Example Inc"));
-        assert_eq!(normalise_name("E.x.a.m.p.l.e"),    normalise_name("Example"));
+        assert_eq!(
+            normalise_name("Example, Inc."),
+            normalise_name("Example Inc")
+        );
+        assert_eq!(normalise_name("E.x.a.m.p.l.e"), normalise_name("Example"));
         // Extra space between tokens survives into the alphanumeric filter
         // (which strips it) — so these also compare equal:
-        assert_eq!(normalise_name("Novartis   AG"),    normalise_name("Novartis AG"));
+        assert_eq!(
+            normalise_name("Novartis   AG"),
+            normalise_name("Novartis AG")
+        );
     }
 
     #[test]

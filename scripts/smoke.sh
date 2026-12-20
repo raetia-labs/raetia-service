@@ -239,4 +239,56 @@ else
   exit 1
 fi
 
+# --- 9. trust anchor discovery ----------------------------------------------
+# GET /.well-known/raetia-ca-root.pem — the URL tenant certs' AIA/CDP point
+# at. Must be public, PEM-shaped, and carry the fingerprint header so
+# verifiers can short-circuit pinning without re-hashing. The expected
+# fingerprint lives in SMOKE_CA_FINGERPRINT if set — skipped when unset so
+# the check is still meaningful on a PR deploy without that secret wired.
+step "9. GET /.well-known/raetia-ca-root.pem"
+CA_HEADERS=$(mktemp)
+CA_BODY=$(curl -sf --max-time 10 -D "$CA_HEADERS" "$API/.well-known/raetia-ca-root.pem")
+
+if ! echo "$CA_BODY" | head -n1 | grep -q '^-----BEGIN CERTIFICATE-----$'; then
+  echo "ERROR: CA endpoint did not return PEM"
+  echo "$CA_BODY" | head -c 400
+  rm -f "$CA_HEADERS"
+  exit 1
+fi
+if ! echo "$CA_BODY" | tail -n1 | grep -q 'END CERTIFICATE'; then
+  echo "ERROR: CA PEM body truncated (no END marker)"
+  rm -f "$CA_HEADERS"
+  exit 1
+fi
+
+CTYPE=$(awk 'tolower($1) == "content-type:" {sub(/\r$/,""); print $2}' "$CA_HEADERS" | head -n1)
+[ "$CTYPE" = "application/x-pem-file" ] \
+  || { echo "ERROR: Content-Type is '$CTYPE', expected application/x-pem-file"; rm -f "$CA_HEADERS"; exit 1; }
+
+CACHE=$(awk 'tolower($1) == "cache-control:" {sub(/\r$/,""); sub(/^[^ ]+ +/,""); print}' "$CA_HEADERS" | head -n1)
+echo "$CACHE" | grep -qi 'public' \
+  || { echo "ERROR: Cache-Control is '$CACHE', expected public, max-age=..."; rm -f "$CA_HEADERS"; exit 1; }
+
+FP=$(awk 'tolower($1) == "x-raetia-ca-fingerprint-sha256:" {sub(/\r$/,""); sub(/^[^ ]+ +/,""); print}' "$CA_HEADERS" | head -n1)
+[ -n "$FP" ] \
+  || { echo "ERROR: X-Raetia-CA-Fingerprint-SHA256 header missing"; rm -f "$CA_HEADERS"; exit 1; }
+echo "  fingerprint = $FP"
+
+# Cross-check: the served PEM must hash to the header's fingerprint.
+# Keeps us honest about any future refactor.
+LOCAL_FP=$(printf '%s' "$CA_BODY" | openssl x509 -noout -fingerprint -sha256 2>/dev/null \
+  | awk -F= '{print $2}' | tr -d '\r')
+[ "$LOCAL_FP" = "$FP" ] \
+  || { echo "ERROR: served PEM hashes to '$LOCAL_FP' but header says '$FP'"; rm -f "$CA_HEADERS"; exit 1; }
+
+# Optional pinning check — if the operator set SMOKE_CA_FINGERPRINT, the
+# served fingerprint must match it, otherwise the CA has silently rotated.
+if [ -n "${SMOKE_CA_FINGERPRINT:-}" ]; then
+  [ "$FP" = "$SMOKE_CA_FINGERPRINT" ] \
+    || { echo "ERROR: CA rotated — expected $SMOKE_CA_FINGERPRINT got $FP"; rm -f "$CA_HEADERS"; exit 1; }
+  echo "  pin check: matches SMOKE_CA_FINGERPRINT ✓"
+fi
+rm -f "$CA_HEADERS"
+echo "ok"
+
 printf '\n✓ smoke passed\n'

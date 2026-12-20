@@ -205,12 +205,11 @@ async fn issue_cert_inner(
 ) -> anyhow::Result<pki::IssuedCert> {
     // Resolve legal_name + country + LEI from the tenant row + its GLEIF
     // metadata (stored at tenant creation).
-    let row: Option<(String, Option<String>, serde_json::Value)> = sqlx::query_as(
-        "SELECT legal_name, v_lei, metadata FROM tenants WHERE tenant_id = $1",
-    )
-    .bind(tenant_id)
-    .fetch_optional(&state.db)
-    .await?;
+    let row: Option<(String, Option<String>, serde_json::Value)> =
+        sqlx::query_as("SELECT legal_name, v_lei, metadata FROM tenants WHERE tenant_id = $1")
+            .bind(tenant_id)
+            .fetch_optional(&state.db)
+            .await?;
     let (legal_name, v_lei, metadata) = row
         .ok_or_else(|| anyhow::anyhow!("tenant {tenant_id} vanished between INSERT and SELECT"))?;
 
@@ -230,10 +229,12 @@ async fn issue_cert_inner(
     let pk_bytes = B64
         .decode(public_key_b64)
         .map_err(|e| anyhow::anyhow!("public_key_b64 decode: {e}"))?;
-    let pk: [u8; 32] = pk_bytes
-        .as_slice()
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("expected 32-byte Ed25519 public key, got {}", pk_bytes.len()))?;
+    let pk: [u8; 32] = pk_bytes.as_slice().try_into().map_err(|_| {
+        anyhow::anyhow!(
+            "expected 32-byte Ed25519 public key, got {}",
+            pk_bytes.len()
+        )
+    })?;
 
     let identity = TenantCsrIdentity {
         legal_name,
@@ -300,15 +301,15 @@ pub struct KeySummary {
 type KeyRow = (
     Uuid,
     Uuid,
-    String,                               // kty
-    String,                               // purpose
-    String,                               // status
-    String,                               // openbao_ref
-    chrono::DateTime<chrono::Utc>,        // created_at
-    Option<String>,                       // cert_pem
-    Option<String>,                       // cert_serial_hex
+    String,                                // kty
+    String,                                // purpose
+    String,                                // status
+    String,                                // openbao_ref
+    chrono::DateTime<chrono::Utc>,         // created_at
+    Option<String>,                        // cert_pem
+    Option<String>,                        // cert_serial_hex
     Option<chrono::DateTime<chrono::Utc>>, // cert_not_after
-    Option<String>,                       // cert_issuer_kind
+    Option<String>,                        // cert_issuer_kind
 );
 
 pub async fn list(
@@ -319,9 +320,9 @@ pub async fn list(
                           cert_pem, cert_serial_hex, cert_not_after, cert_issuer_kind
                    FROM keys";
     let rows: Vec<KeyRow> = if let Some(t) = q.tenant_id {
-        sqlx::query_as(
-            &format!("{sql_all} WHERE tenant_id = $1 ORDER BY created_at DESC LIMIT 200"),
-        )
+        sqlx::query_as(&format!(
+            "{sql_all} WHERE tenant_id = $1 ORDER BY created_at DESC LIMIT 200"
+        ))
         .bind(t)
         .fetch_all(&state.db)
         .await?

@@ -175,9 +175,9 @@ impl OpenBao {
     /// Caller-supplied inputs:
     ///   * csr_pem   — PEM output of pki::assemble_tenant_csr
     ///   * common_name — legal_name. Required by the role template
-    ///                   (require_cn=true); we pass it explicitly even
-    ///                   though it is also in the CSR so OpenBao doesn't
-    ///                   have to re-parse the CSR to validate the role.
+    ///     (require_cn=true); we pass it explicitly even though it is
+    ///     also in the CSR so OpenBao doesn't have to re-parse the CSR
+    ///     to validate the role.
     pub async fn pki_sign_csr(
         &self,
         csr_pem: &str,
@@ -204,10 +204,7 @@ impl OpenBao {
             expiration: Option<i64>,
         }
 
-        let url = format!(
-            "{}/v1/{}/sign/{}",
-            self.addr, PKI_MOUNT, PKI_TENANT_ROLE
-        );
+        let url = format!("{}/v1/{}/sign/{}", self.addr, PKI_MOUNT, PKI_TENANT_ROLE);
         let body = Req {
             csr: csr_pem,
             common_name,

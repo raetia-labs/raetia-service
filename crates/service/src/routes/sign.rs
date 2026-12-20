@@ -123,6 +123,7 @@ pub async fn create(
     Json(req): Json<SignRequest>,
 ) -> Result<(StatusCode, Json<SignResponse>), SignError> {
     // Look up the key (+ tenant + lei/plei for the authority field).
+    #[allow(clippy::type_complexity)]
     let row: Option<(Uuid, Uuid, String, Option<String>, Option<String>)> = sqlx::query_as(
         "SELECT k.key_id, k.tenant_id, k.openbao_ref, t.v_lei, t.p_lei
          FROM keys k
@@ -150,9 +151,7 @@ pub async fn create(
     let signature = state.openbao.sign(&bao_name, &payload).await?;
 
     // Build the provenance event.
-    let authority = v_lei
-        .clone()
-        .or(p_lei.clone()); // prefer LEI; fall back to P-LEI
+    let authority = v_lei.clone().or(p_lei.clone()); // prefer LEI; fall back to P-LEI
     let actor = req
         .actor
         .clone()
@@ -188,12 +187,11 @@ pub async fn create(
     };
 
     // Fetch prev_hash — latest event for this tenant, or 32 zeros for genesis.
-    let prev_hash: Option<(Vec<u8>,)> = sqlx::query_as(
-        "SELECT hash FROM events WHERE tenant_id = $1 ORDER BY seq DESC LIMIT 1",
-    )
-    .bind(tenant_id)
-    .fetch_optional(&state.db)
-    .await?;
+    let prev_hash: Option<(Vec<u8>,)> =
+        sqlx::query_as("SELECT hash FROM events WHERE tenant_id = $1 ORDER BY seq DESC LIMIT 1")
+            .bind(tenant_id)
+            .fetch_optional(&state.db)
+            .await?;
     let prev = prev_hash.map(|r| r.0).unwrap_or_else(|| vec![0u8; 32]);
 
     let canon = canonical_event(&body);

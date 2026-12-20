@@ -38,7 +38,13 @@ pub fn table(headers: &[&str]) -> Table {
     let mut t = Table::new();
     t.load_preset(UTF8_FULL)
         .set_content_arrangement(ContentArrangement::Dynamic)
-        .set_header(headers.iter().copied().map(String::from).collect::<Vec<_>>());
+        .set_header(
+            headers
+                .iter()
+                .copied()
+                .map(String::from)
+                .collect::<Vec<_>>(),
+        );
     t
 }
 
