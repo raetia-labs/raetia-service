@@ -299,6 +299,24 @@ pub struct KeySummary {
     pub cert_not_after: Option<chrono::DateTime<chrono::Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cert_issuer_kind: Option<String>,
+    /// Parsed view of `cert_pem`, when present and parseable. Lets any
+    /// client (the demo UI, a pilot's JS) render subject / issuer / LEI /
+    /// validity / fingerprint without implementing X.509 itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cert_info: Option<crate::pki::CertInspection>,
+}
+
+/// Parse `cert_pem` into a `CertInspection` if present; swallow parse errors
+/// as `None` so a historical malformed row never 500s the list endpoint.
+fn maybe_parse_cert_info(cert_pem: Option<&str>) -> Option<crate::pki::CertInspection> {
+    let pem = cert_pem?;
+    match crate::pki::inspect_cert_pem(pem) {
+        Ok(info) => Some(info),
+        Err(e) => {
+            tracing::warn!(error = %e, "attached cert_pem failed to parse — cert_info omitted");
+            None
+        }
+    }
 }
 
 type KeyRow = (
@@ -358,6 +376,7 @@ pub async fn list(
                     status,
                     openbao_ref,
                     created_at,
+                    cert_info: maybe_parse_cert_info(cert_pem.as_deref()),
                     cert_pem,
                     cert_serial_hex,
                     cert_not_after,
@@ -410,6 +429,7 @@ pub async fn get_one(
         status,
         openbao_ref,
         created_at,
+        cert_info: maybe_parse_cert_info(cert_pem.as_deref()),
         cert_pem,
         cert_serial_hex,
         cert_not_after,

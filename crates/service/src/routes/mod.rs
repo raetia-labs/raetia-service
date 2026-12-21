@@ -11,6 +11,7 @@ mod health;
 mod keys;
 mod sign;
 mod tenants;
+mod verify_cert_chain;
 mod verify_signature;
 mod well_known;
 
@@ -27,11 +28,18 @@ pub fn router(state: AppState) -> Router {
         .route("/", get(health::root))
         .route("/v1/tenants", post(tenants::create).get(tenants::list))
         .route("/v1/keys", post(keys::create).get(keys::list))
-        .route("/v1/keys/{key_id}", get(keys::get_one))
+        // Axum 0.7 path-param syntax is `:name`, not `{name}` (the latter
+        // becomes a literal string match and silently 404s every real UUID).
+        // Stage 3B shipped with `{key_id}`; cli-smoke's `raetiactl key cert`
+        // step was coded as skip-on-fail, so the broken route rode through
+        // green CI unnoticed. Task #10 (smoke.sh observability) covers the
+        // underlying "silent 404" class of bug.
+        .route("/v1/keys/:key_id", get(keys::get_one))
         .route("/v1/sign", post(sign::create))
         .route("/v1/events", get(sign::list))
         .route("/v1/verify", get(sign::verify))
         .route("/v1/verify-signature", post(verify_signature::verify))
+        .route("/v1/verify-cert-chain", post(verify_cert_chain::verify))
         .route(
             "/.well-known/raetia-ca-root.pem",
             get(well_known::raetia_ca_root),

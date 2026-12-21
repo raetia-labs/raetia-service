@@ -999,6 +999,123 @@ and the pin check turns on retroactively.
 
 ---
 
+### Incident · Stage 3B route syntax (`{key_id}` vs `:key_id`) silently 404-ing
+
+**Symptom:** after Stage 3B merged and the service deployed, the live
+`GET /v1/keys/{id}` returned `404` with an empty body — axum's default
+"no such route" response, NOT the service's own `KeyError::KeyNotFound`
+JSON. Surfaced only when the Stage 4 demo UI tried to fetch the
+sentinel key via the new cert viewer modal: cli-smoke had been green
+the whole time.
+
+**Root cause (two bugs in one incident):**
+
+1. Axum 0.7 uses `:name` syntax for path parameters. `{name}` (which I
+   wrote in `routes/mod.rs`) is the matchit-style syntax adopted in
+   axum 0.8 — in 0.7 it registers as a literal string match for the
+   URL `/v1/keys/{key_id}`, so every real UUID 404s. The handler
+   itself was fine; only the route registration was wrong.
+2. The cli-smoke step for `raetiactl key cert --pem` was written as
+   `if ! raetiactl key cert ...; then echo skipped; exit 0; fi`. The
+   intent was to skip gracefully for a sentinel key with no cert
+   attached (pre-Stage-2C data). The effect was to skip on ANY
+   failure — including the 404 from the broken route — so CI stayed
+   green across the regression.
+
+**Fix:**
+
+- `routes/mod.rs`: `/v1/keys/{key_id}` → `/v1/keys/:key_id`.
+- `.github/workflows/ci.yml` (cli-smoke step): the skip is now gated
+  on `grep -q "has no cert attached"` in the raetiactl stderr. Any
+  other failure fails the step red. Pattern applies more generally to
+  "catch-all skip" shapes in smoke scripts.
+
+**Lesson:** a smoke step that cannot distinguish a legitimate skip
+from a real regression is worse than no step at all — it manufactures
+confidence. Related to task #10 (`smoke.sh` observability: capture
+HTTP status + body) and now blocks Stage 4's validation path. The
+Stage 4 PR picks up both the route-syntax fix and the cli-smoke fix.
+
+**Git:** `fix(routes): Stage 3B route syntax for axum 0.7 + cli-smoke silent-skip guard`.
+
+---
+
+### Session · PKI Stage 4 — demo UI cert viewer + counterparty chain-verify
+
+**What:** the UI side of task #7, with the server changes to back it.
+Demo pilots and investors now see the full ETSI 319 412-1 story on the
+page itself — not through CLI or curl. Each signer card carries a
+"View X.509 cert" link opening a modal with subject / issuer /
+bound LEI / validity / SHA-256 fingerprint / raw PEM. The counterparty
+"See what X receives" modal now runs a cert-chain check against the
+Raetia Root BEFORE the Ed25519 signature check, matching the real
+order a regulated verifier would use.
+
+**How:**
+
+Service (new endpoint + shared parse path):
+
+- `pki.rs` gains `CertInspection` (Serialize) + `inspect_cert_pem`,
+  and `VerifyChainOutcome` + `verify_leaf_against_ca`. Mirrors the
+  CLI's `commands/ca.rs` byte-for-byte in output shape; the two copies
+  exist because the CLI must compile without the service, and lifting
+  them into a third crate (`raetia-crypto`) is a Phase C refactor.
+- `routes/keys.rs` adds `cert_info: Option<CertInspection>` to
+  `KeySummary`. `list` and `get_one` populate it via
+  `maybe_parse_cert_info`, which swallows parse errors as `None` so a
+  single bad historical row cannot 500 the list endpoint.
+- `routes/verify_cert_chain.rs` (new, ~60 LOC): `POST /v1/verify-cert-chain`.
+  Public (added to `auth::PUBLIC_POST_PATHS`). 503 when `state.ca`
+  is None, 400 on cert PEM that does not parse at all, 200 with
+  `valid: false, reason: "…"` for a cert that parses but does not
+  chain. Mirrors the CLI's `ca verify` exit-code semantics.
+
+Demo (`raetia-deploy/demo-site/index.html`):
+
+- New `.cert-record` CSS block, parallel to the existing GLEIF record
+  styles, with a `details.pem` disclosure for the raw PEM. New
+  `.party .cert-link` style for the inline action on the signer card.
+- `renderParty(p, opts = {})` grows an `opts.certScTab` parameter;
+  the scenario renderer passes it only for the signer (`sc.flow.left`).
+  A `click` handler attached to `.cert-link` stops propagation so
+  clicking the link does not also fire the enclosing GLEIF-record
+  handler.
+- `openCertModal(scTab)` fetches `/demo-api/v1/keys/{key_id}`, reads
+  `cert_info` + `cert_pem`, renders. "No cert attached" degrades
+  cleanly with the same copy as the CLI's `raetiactl key cert`.
+- `openReceiverModal` inserts a new `rs2a` step between GLEIF
+  resolution (rs2) and signature verify (rs3). It pulls the cert via
+  `/v1/keys/{key_id}`, posts it to `/v1/verify-cert-chain`, and shows
+  "Cert valid · chains to Raetia Root CA · fingerprint EE:…" (truncated
+  for the step line). 503 on the chain endpoint (CA not loaded) marks
+  the step "pending" with a note and falls through to the existing
+  signature verify so the demo narrative continues.
+
+**Non-goals (for later tasks):**
+
+- Smoke coverage of the new endpoint (task #8).
+- `docs/eidas/pki.md` — the eIDAS-flavoured writeup of the full chain
+  (task #8).
+- Lifting the duplicated cert-parse code into a shared sub-crate
+  (Phase C).
+
+**Lesson:** the cross-repo narrative check paid off here — the demo
+site lives in `raetia-deploy` but reads from the service in
+`raetia-service`. Writing both halves in the same session kept the
+response shape on `/v1/keys/{id}` honest; otherwise the UI would have
+either over-fetched or missed fields.
+
+**Side effect:** `routes/keys.rs::list` now calls `inspect_cert_pem`
+for every row with a `cert_pem`. Cost is small (a single parse per
+row), and the list endpoint is already read-only and tenant-scoped, so
+no latency regression at demo scale. If a future pilot ever lists
+>1k keys per request, flip `cert_info` behind a query flag or move
+parsing into a lazy field.
+
+**Git:** `feat(pki): Phase B·E1a Stage 4 — demo cert viewer modal + chain-verify step + POST /v1/verify-cert-chain`.
+
+---
+
 ### Session · PKI Stage 3B — raetiactl ca show / ca verify / key cert
 
 **What:** CLI side of task #6. Three subcommands wired against the
@@ -1201,6 +1318,9 @@ plan, which it should have been from the start.
 - Phase B · E1a Stage 3B: **shipped** (`raetiactl ca show` /
   `raetiactl ca verify` / `raetiactl key cert <id>` +
   `GET /v1/keys/{key_id}` + three new cli-smoke steps).
+- Phase B · E1a Stage 4: **shipped** (demo cert viewer modal on signer
+  cards + chain-verify step in counterparty modal, backed by
+  `POST /v1/verify-cert-chain` + `cert_info` on `GET /v1/keys/{id}`).
 - Demo at `demo.raetia.swiss`: **live**, password-gated, `noindex`,
   four scenarios, per-user sandboxes, inspector, GLEIF modal,
   counterparty receiver modal.
@@ -1213,8 +1333,7 @@ plan, which it should have been from the start.
 
 | # | Task | Status |
 | --- | --- | --- |
-| #7 | Demo UI cert viewer + chain-verify step in counterparty modal | Next session |
-| #8 | Smoke extension for certs + `docs/eidas/pki.md` writeup | Can run in parallel with #7 |
+| #8 | Smoke extension for certs + `docs/eidas/pki.md` writeup | Next session (last E1a item) |
 | #9 | Phase B·O — align smoke-bootstrap.sh default LEI with smoke.sh step 7 | Small cleanup |
 | #10 | Phase B·O — smoke.sh observability: capture HTTP status + body on curl -sf failures | Small cleanup |
 | #2 | Track N · N1 — NGSI-LD envelope on `POST /v1/sign` | After Phase B·E1a |
