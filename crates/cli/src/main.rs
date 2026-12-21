@@ -32,5 +32,6 @@ async fn main() -> Result<()> {
         Command::Verify(c) => commands::verify::run(c, &client, out).await,
         Command::Events(c) => commands::events::run(c, &client, out).await,
         Command::Lei(c) => commands::lei::run(c, out).await,
+        Command::Ca(c) => commands::ca::run(c, &client, out).await,
     }
 }

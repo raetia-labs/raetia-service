@@ -74,6 +74,24 @@ impl Client {
         self.send::<T>(Method::GET, path, None::<&()>, false).await
     }
 
+    /// GET a path and return the raw response body as text. Used for
+    /// endpoints that don't return JSON — notably
+    /// `/.well-known/raetia-ca-root.pem`.
+    pub async fn get_text(&self, path: &str) -> Result<String> {
+        let resp = self
+            .http
+            .get(self.url(path))
+            .send()
+            .await
+            .with_context(|| format!("GET {}", path))?;
+        let status = resp.status();
+        let text = resp.text().await.context("reading response body")?;
+        if !status.is_success() {
+            return Err(error_from(status, &text, path));
+        }
+        Ok(text)
+    }
+
     pub async fn get_auth<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
         self.send::<T>(Method::GET, path, None::<&()>, true).await
     }

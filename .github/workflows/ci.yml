@@ -460,6 +460,66 @@ jobs:
           RAETIA_WRITE_KEY: ${{ secrets.SMOKE_WRITE_KEY }}
         run: ./target/release/raetiactl events verify-chain --tenant ${{ secrets.SMOKE_TENANT_ID }}
 
+      # ---- Stage 3B: Raetia Root CA discovery + chain verify -----------
+      # `ca show` renders the trust anchor served at
+      # /.well-known/raetia-ca-root.pem — JSON mode here so the pin check
+      # is a strict string compare instead of a substring search on a
+      # table. `ca show --pem` round-trips the raw body through the
+      # binary so we catch any accidental content mangling.
+      # `key cert` exercises the new GET /v1/keys/{id} endpoint and the
+      # cert viewer; the sentinel key may have no cert attached yet on
+      # older pre-Stage-2C data, so this step is a smoke, not a gate.
+      - name: raetiactl ca show (JSON, fingerprint pin)
+        env:
+          RAETIA_URL: https://api.raetia.swiss
+          EXPECT_FP:  ${{ secrets.SMOKE_CA_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          out=$(./target/release/raetiactl --json ca show)
+          echo "$out" | jq .
+          got=$(echo "$out" | jq -r '.fingerprint_sha256')
+          if [ -n "${EXPECT_FP:-}" ]; then
+            [ "$got" = "$EXPECT_FP" ] \
+              || { echo "fingerprint drift: got $got, expected $EXPECT_FP"; exit 1; }
+            echo "pin check: matches SMOKE_CA_FINGERPRINT ✓"
+          else
+            echo "no SMOKE_CA_FINGERPRINT configured — pin check skipped"
+          fi
+
+      - name: raetiactl ca show --pem (round-trip)
+        env:
+          RAETIA_URL: https://api.raetia.swiss
+        run: |
+          set -euo pipefail
+          pem=$(./target/release/raetiactl ca show --pem)
+          echo "$pem" | head -n1 | grep -q '^-----BEGIN CERTIFICATE-----$'
+          echo "$pem" | tail -n1 | grep -q 'END CERTIFICATE'
+          # cross-check: PEM body hashes to the fingerprint ca show --json reports
+          body_fp=$(printf '%s' "$pem" \
+            | openssl x509 -noout -fingerprint -sha256 \
+            | awk -F= '{print $2}')
+          json_fp=$(./target/release/raetiactl --json ca show | jq -r '.fingerprint_sha256')
+          [ "$body_fp" = "$json_fp" ] \
+            || { echo "ca show --pem body does not hash to ca show --json fingerprint"; exit 1; }
+
+      - name: raetiactl ca verify (sentinel leaf, if cert present)
+        env:
+          RAETIA_URL:       https://api.raetia.swiss
+          RAETIA_WRITE_KEY: ${{ secrets.SMOKE_WRITE_KEY }}
+        run: |
+          set -euo pipefail
+          # Pull the sentinel key's cert via `key cert --pem`. If the
+          # sentinel is from before Stage 2C landed, `key cert` prints
+          # the "no cert attached" error and exits non-zero — don't fail
+          # the build for that, just skip this step.
+          if ! ./target/release/raetiactl key cert --pem ${{ secrets.SMOKE_KEY_ID }} \
+                > /tmp/sentinel-leaf.pem 2>/tmp/cert-err; then
+            echo "skipped — sentinel key has no cert attached:"
+            cat /tmp/cert-err
+            exit 0
+          fi
+          ./target/release/raetiactl ca verify --cert-file /tmp/sentinel-leaf.pem
+
   db-tamper-smoke:
     # Tier-2 smoke: the chain-correctness regression check. SSHes into the
     # VPS, directly modifies a row in the events table via psql, and

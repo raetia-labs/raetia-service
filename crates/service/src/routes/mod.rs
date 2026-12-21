@@ -27,6 +27,7 @@ pub fn router(state: AppState) -> Router {
         .route("/", get(health::root))
         .route("/v1/tenants", post(tenants::create).get(tenants::list))
         .route("/v1/keys", post(keys::create).get(keys::list))
+        .route("/v1/keys/{key_id}", get(keys::get_one))
         .route("/v1/sign", post(sign::create))
         .route("/v1/events", get(sign::list))
         .route("/v1/verify", get(sign::verify))

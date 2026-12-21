@@ -54,6 +54,9 @@ pub enum Command {
     /// GLEIF LEI utilities.
     #[command(subcommand)]
     Lei(LeiCmd),
+    /// Raetia Root CA operations (trust anchor discovery + chain verify).
+    #[command(subcommand)]
+    Ca(CaCmd),
 }
 
 // ---------- config ----------
@@ -110,6 +113,17 @@ pub enum KeyCmd {
         #[arg(long)]
         tenant: Option<Uuid>,
     },
+    /// Fetch and inspect the X.509 certificate attached to a key.
+    Cert(KeyCertArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct KeyCertArgs {
+    /// Key UUID.
+    pub key_id: Uuid,
+    /// Print the raw PEM body on stdout instead of the inspection table.
+    #[arg(long)]
+    pub pem: bool,
 }
 
 #[derive(Debug, Args)]
@@ -191,6 +205,35 @@ pub enum EventsCmd {
 pub enum LeiCmd {
     /// Resolve an LEI against api.gleif.org (bypasses the service; no auth).
     Lookup { lei: String },
+}
+
+// ---------- ca ----------
+
+#[derive(Debug, Subcommand)]
+pub enum CaCmd {
+    /// Fetch the Raetia Root CA from /.well-known/raetia-ca-root.pem and
+    /// print its subject, issuer, serial, validity, and SHA-256 fingerprint.
+    Show(CaShowArgs),
+    /// Verify that a leaf X.509 certificate chains to the Raetia Root CA.
+    Verify(CaVerifyArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct CaShowArgs {
+    /// Print the raw PEM body on stdout instead of the inspection table.
+    #[arg(long)]
+    pub pem: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct CaVerifyArgs {
+    /// Path to the leaf certificate PEM to verify.
+    #[arg(long)]
+    pub cert_file: String,
+    /// Path to the Raetia Root CA PEM. When omitted, the CA is fetched from
+    /// `/.well-known/raetia-ca-root.pem` on the configured service URL.
+    #[arg(long)]
+    pub ca_file: Option<String>,
 }
 
 #[cfg(test)]

@@ -999,6 +999,92 @@ and the pin check turns on retroactively.
 
 ---
 
+### Session · PKI Stage 3B — raetiactl ca show / ca verify / key cert
+
+**What:** CLI side of task #6. Three subcommands wired against the
+Stage 3A `/.well-known/raetia-ca-root.pem` endpoint plus a new single-
+row `GET /v1/keys/{key_id}` server route. Closes the `raetiactl` loop
+on tenant X.509 — pilots, auditors, and the CI deploy chain can now
+fetch the trust anchor, inspect any issued leaf, and confirm a chain
+without curl or openssl.
+
+**How:**
+
+Server:
+
+- `routes/keys.rs` gains `KeyError::KeyNotFound(Uuid)` (→ 404) and
+  a new `pub async fn get_one(State, Path<Uuid>)` that reads the same
+  row the `list` endpoint selects, returns the same `KeySummary`
+  shape. Wired in `routes/mod.rs` as
+  `.route("/v1/keys/{key_id}", get(keys::get_one))`. No new sql: the
+  SELECT is parameterised on `key_id` instead of `tenant_id`.
+
+CLI (`crates/cli`):
+
+- `Cargo.toml`: adds `chrono`, `ed25519-dalek`, `hex`, `sha2`,
+  `x509-parser` from the workspace (so service and CLI parse the same
+  bytes through the same stack).
+- `cli.rs`: new top-level `Ca(CaCmd)` with `Show`/`Verify` arms, and
+  `KeyCmd::Cert(KeyCertArgs)` added to the existing `key` namespace.
+  `ca verify` takes `--cert-file <path>` and optional `--ca-file`
+  (defaults to fetching the trust anchor from the configured service
+  URL). `ca show` + `key cert` both support `--pem` for raw PEM
+  passthrough, and `--json` (global) for scripting.
+- `client.rs`: new `get_text(path)` for the non-JSON
+  `/.well-known/raetia-ca-root.pem` body.
+- `commands/ca.rs` (new, ~300 LOC): shared `inspect_cert` /
+  `emit_cert_table` used by both `ca show` and `key cert` so the
+  output is pixel-for-pixel identical. `verify_chain` does three
+  checks: (1) leaf issuer DN == CA subject DN; (2) now within leaf
+  validity window; (3) Ed25519 signature over `tbs_certificate.raw`
+  verifies under the CA's SPKI (`ed25519-dalek::VerifyingKey`).
+  Richer policy (key usage, EKU, name constraints, path length)
+  continues to live in `service/src/pki.rs::TrustAnchors` and will be
+  lifted into this CLI when task #7 / task #8 land. On `INVALID`,
+  `ca verify` exits code 2 so CI and scripts can gate on it directly.
+- `commands/key.rs`: `KeyCmd::Cert(a)` branch calls
+  `client.get("/v1/keys/<id>")`, extracts `cert_pem`, delegates to
+  `ca::inspect_cert` + `ca::emit_cert_table`. If the key has no cert
+  attached, prints a clear remediation message mentioning the
+  OpenBao PKI engine, exits non-zero.
+- Three unit tests in `commands/ca.rs`: `inspect_cert` field extract
+  against an embedded test CA (same PEM as the Stage 3A service unit
+  test, so the two sides agree on the fingerprint byte-for-byte);
+  `verify_chain` self-chain (issuer==subject, sig verifies under
+  own public key) returns VALID; `colon_upper_hex` shape.
+
+LEI extraction (ETSI EN 319 412-1 `organizationIdentifier`,
+OID 2.5.4.97) uses `Oid::from(&[2,5,4,97])` rather than the x509-parser
+`oid!` macro — the macro's syntax has shifted across patch releases
+and the array form compiles on anything 0.16+.
+
+CI (`.github/workflows/ci.yml` → `cli-smoke` job):
+
+- `raetiactl --json ca show` → pins `.fingerprint_sha256` against the
+  `SMOKE_CA_FINGERPRINT` secret, same pin as `smoke` job step 9.
+- `raetiactl ca show --pem` → round-trip check: PEM body hashes to
+  the fingerprint `--json ca show` reports.
+- `raetiactl key cert --pem <SMOKE_KEY_ID>` → `ca verify` against
+  the fetched trust anchor. If the sentinel key predates Stage 2C and
+  has no cert attached, the step prints a skip note and exits 0 so
+  the build doesn't go red on a historical gap.
+
+**Lesson:** the pure `render(Option<&RaetiaCa>)` split in Stage 3A's
+well_known route had a direct analogue in the CLI: factor
+`inspect_cert` + `emit_cert_table` out of the subcommand handlers so
+`ca show` and `key cert` share one code path. Two user-facing commands,
+one maintenance surface, identical columns. Worth doing before you have
+the second caller, not after.
+
+**Side effect:** `--features demo` CLI builds aren't a thing — the
+feature gating is service-only. `raetiactl` builds the same with and
+without `--release`, and the new deps stay in the dependency tree
+regardless.
+
+**Git:** `feat(pki): Phase B·E1a Stage 3B — raetiactl ca show / ca verify / key cert + GET /v1/keys/{id}`.
+
+---
+
 ### Session · PR integration smoke (CI job `pr-smoke`)
 
 **What:** every pull request now spins the entire stack up on GitHub's
@@ -1112,6 +1198,9 @@ plan, which it should have been from the start.
   one-shot startup backfill).
 - Phase B · E1a Stage 3A: **shipped** (`GET /.well-known/raetia-ca-root.pem`
   with fingerprint header, smoke step 9).
+- Phase B · E1a Stage 3B: **shipped** (`raetiactl ca show` /
+  `raetiactl ca verify` / `raetiactl key cert <id>` +
+  `GET /v1/keys/{key_id}` + three new cli-smoke steps).
 - Demo at `demo.raetia.swiss`: **live**, password-gated, `noindex`,
   four scenarios, per-user sandboxes, inspector, GLEIF modal,
   counterparty receiver modal.
@@ -1124,9 +1213,10 @@ plan, which it should have been from the start.
 
 | # | Task | Status |
 | --- | --- | --- |
-| #6 (Stage 3B) | `raetiactl ca show` / `raetiactl key cert <id>` / `raetiactl verify --cert-file` | Next session |
-| #7 | Demo UI cert viewer + chain-verify step in counterparty modal | After #6 |
-| #8 | Smoke extension for certs + `docs/eidas/pki.md` writeup | After #6 |
+| #7 | Demo UI cert viewer + chain-verify step in counterparty modal | Next session |
+| #8 | Smoke extension for certs + `docs/eidas/pki.md` writeup | Can run in parallel with #7 |
+| #9 | Phase B·O — align smoke-bootstrap.sh default LEI with smoke.sh step 7 | Small cleanup |
+| #10 | Phase B·O — smoke.sh observability: capture HTTP status + body on curl -sf failures | Small cleanup |
 | #2 | Track N · N1 — NGSI-LD envelope on `POST /v1/sign` | After Phase B·E1a |
 | #3 | Track N · N2 — Smart Data Models alignment + published `@context` | After N1 |
 | #4 | Track N · N3 — Coraine sidecar + publish/subscribe adapter | After N2 |

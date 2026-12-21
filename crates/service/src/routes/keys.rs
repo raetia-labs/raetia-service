@@ -5,7 +5,7 @@
 //! the vault.
 
 use axum::{
-    extract::{Query, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     Json,
 };
@@ -66,6 +66,8 @@ pub enum KeyError {
     UnsupportedKty(String),
     #[error("tenant {0} not found")]
     TenantNotFound(Uuid),
+    #[error("key {0} not found")]
+    KeyNotFound(Uuid),
     #[error("openbao error: {0}")]
     OpenBao(#[from] OpenBaoError),
     #[error("database error")]
@@ -77,6 +79,7 @@ impl axum::response::IntoResponse for KeyError {
         let (status, msg) = match &self {
             KeyError::UnsupportedKty(_) => (StatusCode::BAD_REQUEST, self.to_string()),
             KeyError::TenantNotFound(_) => (StatusCode::NOT_FOUND, self.to_string()),
+            KeyError::KeyNotFound(_) => (StatusCode::NOT_FOUND, self.to_string()),
             KeyError::OpenBao(e) => {
                 tracing::error!(error = ?e, "openbao error");
                 (StatusCode::BAD_GATEWAY, "openbao error".into())
@@ -363,4 +366,53 @@ pub async fn list(
             )
             .collect(),
     ))
+}
+
+/// GET /v1/keys/{key_id} — fetch a single key by its UUID. Returns the
+/// same `KeySummary` shape as the list endpoint, including the optional
+/// cert_* fields. Public (read-only), consistent with GET /v1/keys and
+/// GET /v1/verify. The canonical caller is `raetiactl key cert <id>`,
+/// which pulls the row to extract `cert_pem` for inspection or chain
+/// verification.
+pub async fn get_one(
+    State(state): State<AppState>,
+    Path(key_id): Path<Uuid>,
+) -> Result<Json<KeySummary>, KeyError> {
+    let row: Option<KeyRow> = sqlx::query_as(
+        "SELECT key_id, tenant_id, kty, purpose, status, openbao_ref, created_at,
+                cert_pem, cert_serial_hex, cert_not_after, cert_issuer_kind
+         FROM keys
+         WHERE key_id = $1",
+    )
+    .bind(key_id)
+    .fetch_optional(&state.db)
+    .await?;
+
+    let (
+        key_id,
+        tenant_id,
+        kty,
+        purpose,
+        status,
+        openbao_ref,
+        created_at,
+        cert_pem,
+        cert_serial_hex,
+        cert_not_after,
+        cert_issuer_kind,
+    ) = row.ok_or(KeyError::KeyNotFound(key_id))?;
+
+    Ok(Json(KeySummary {
+        key_id,
+        tenant_id,
+        kty,
+        purpose,
+        status,
+        openbao_ref,
+        created_at,
+        cert_pem,
+        cert_serial_hex,
+        cert_not_after,
+        cert_issuer_kind,
+    }))
 }
