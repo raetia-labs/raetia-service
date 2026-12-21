@@ -2,8 +2,9 @@ use anyhow::Result;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::cli::{KeyCmd, KeyCreateArgs};
+use crate::cli::{KeyCertArgs, KeyCmd, KeyCreateArgs};
 use crate::client::Client;
+use crate::commands::ca as ca_cmd;
 use crate::output::{self, Format};
 
 #[derive(Debug, Serialize)]
@@ -17,6 +18,7 @@ pub async fn run(cmd: KeyCmd, client: &Client, out: Format) -> Result<()> {
     match cmd {
         KeyCmd::Create(a) => create(a, client, out).await,
         KeyCmd::List { tenant } => list(tenant, client, out).await,
+        KeyCmd::Cert(a) => cert(a, client, out).await,
     }
 }
 
@@ -95,4 +97,36 @@ fn scalar(v: &Value) -> String {
         Value::String(s) => s.clone(),
         other => other.to_string(),
     }
+}
+
+/// `raetiactl key cert <key-id>` — fetch the single key row and inspect
+/// its attached tenant X.509 cert. Delegates the parse + render to the
+/// `ca` module's `inspect_cert` so the field layout stays identical
+/// across `ca show` and `key cert`.
+async fn cert(a: KeyCertArgs, client: &Client, out: Format) -> anyhow::Result<()> {
+    use anyhow::{anyhow, Context};
+
+    let path = format!("/v1/keys/{}", a.key_id);
+    let resp: Value = client
+        .get(&path)
+        .await
+        .with_context(|| format!("GET {}", path))?;
+
+    let cert_pem = resp
+        .get("cert_pem")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| {
+            anyhow!(
+                "key {} has no cert attached (service may not have been able to issue one; check that the OpenBao PKI engine was reachable at key-creation time, then re-run POST /v1/keys to issue a fresh one)",
+                a.key_id
+            )
+        })?;
+
+    if a.pem {
+        print!("{cert_pem}");
+        return Ok(());
+    }
+
+    let info = ca_cmd::inspect_cert(cert_pem)?;
+    ca_cmd::emit_cert_table(&info, &format!("key {}", a.key_id), out)
 }

@@ -1726,15 +1726,20 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "chrono",
  "clap",
  "comfy-table",
  "dirs",
+ "ed25519-dalek",
+ "hex",
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "toml",
  "uuid",
+ "x509-parser",
 ]
 
 [[package]]
