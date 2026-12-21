@@ -999,6 +999,47 @@ and the pin check turns on retroactively.
 
 ---
 
+### Incident · Stage 3B route syntax (`{key_id}` vs `:key_id`) silently 404-ing
+
+**Symptom:** after Stage 3B merged and the service deployed, the live
+`GET /v1/keys/{id}` returned `404` with an empty body — axum's default
+"no such route" response, NOT the service's own `KeyError::KeyNotFound`
+JSON. Surfaced only when the Stage 4 demo UI tried to fetch the
+sentinel key via the new cert viewer modal: cli-smoke had been green
+the whole time.
+
+**Root cause (two bugs in one incident):**
+
+1. Axum 0.7 uses `:name` syntax for path parameters. `{name}` (which I
+   wrote in `routes/mod.rs`) is the matchit-style syntax adopted in
+   axum 0.8 — in 0.7 it registers as a literal string match for the
+   URL `/v1/keys/{key_id}`, so every real UUID 404s. The handler
+   itself was fine; only the route registration was wrong.
+2. The cli-smoke step for `raetiactl key cert --pem` was written as
+   `if ! raetiactl key cert ...; then echo skipped; exit 0; fi`. The
+   intent was to skip gracefully for a sentinel key with no cert
+   attached (pre-Stage-2C data). The effect was to skip on ANY
+   failure — including the 404 from the broken route — so CI stayed
+   green across the regression.
+
+**Fix:**
+
+- `routes/mod.rs`: `/v1/keys/{key_id}` → `/v1/keys/:key_id`.
+- `.github/workflows/ci.yml` (cli-smoke step): the skip is now gated
+  on `grep -q "has no cert attached"` in the raetiactl stderr. Any
+  other failure fails the step red. Pattern applies more generally to
+  "catch-all skip" shapes in smoke scripts.
+
+**Lesson:** a smoke step that cannot distinguish a legitimate skip
+from a real regression is worse than no step at all — it manufactures
+confidence. Related to task #10 (`smoke.sh` observability: capture
+HTTP status + body) and now blocks Stage 4's validation path. The
+Stage 4 PR picks up both the route-syntax fix and the cli-smoke fix.
+
+**Git:** `fix(routes): Stage 3B route syntax for axum 0.7 + cli-smoke silent-skip guard`.
+
+---
+
 ### Session · PKI Stage 4 — demo UI cert viewer + counterparty chain-verify
 
 **What:** the UI side of task #7, with the server changes to back it.
