@@ -101,6 +101,15 @@ async fn main() -> anyhow::Result<()> {
         .context("could not mount OpenBao transit engine")?;
     info!("openbao transit engine ready");
 
+    // Keep the service's OpenBao token alive forever. The token is minted
+    // `-period=72h` by `openbao-provision.sh`, and each `renew-self` call
+    // resets that clock; this loop fires every 6h, well inside the period.
+    // Zero manual rotation under normal operation — if an operator ever
+    // sees `openbao token renewal FAILED` in the logs they have ~66h to
+    // act before signing starts failing.
+    openbao.clone().spawn_renew_loop();
+    info!("openbao token renewal loop started (every 6h)");
+
     // Raetia Root CA — the trust anchor served at
     // /.well-known/raetia-ca-root.pem. Non-fatal if missing: the service
     // still runs for signing/verification; the well-known endpoint 503s

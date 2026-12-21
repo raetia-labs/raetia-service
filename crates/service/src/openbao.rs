@@ -249,6 +249,67 @@ impl OpenBao {
         let _ = parsed.data.issuing_ca; // fetched separately via /pki/cert/ca
         Ok(parsed.data.certificate)
     }
+
+    /// Renew the service's own OpenBao token against `auth/token/renew-self`.
+    /// The service token is created `-period=72h` by the provisioning script;
+    /// each successful renew resets that clock. `spawn_renew_loop` below is
+    /// what keeps the token alive in a running service — this method is the
+    /// one HTTP call that does the work, factored out so operator tools or a
+    /// future manual-renew command can reuse it.
+    pub async fn renew_self(&self) -> Result<(), OpenBaoError> {
+        let url = format!("{}/v1/auth/token/renew-self", self.addr);
+        let resp = self
+            .http
+            .post(&url)
+            .header("X-Vault-Token", &self.token)
+            .send()
+            .await
+            .map_err(|e| OpenBaoError::Api(format!("renew-self request: {e}")))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(OpenBaoError::Api(format!(
+                "renew-self failed: {} {}",
+                status.as_u16(),
+                body
+            )));
+        }
+        Ok(())
+    }
+
+    /// Background task: renew the service token on a fixed cadence that
+    /// fits inside the token's period with a lot of headroom. The product
+    /// story is that credentials inside the service never live long enough
+    /// to need a human rotation; this loop is what makes that claim true.
+    ///
+    /// Cadence: every 6 hours, well inside the 72h period. One missed
+    /// renewal (transient OpenBao hiccup, network blip) still leaves ~66h
+    /// before the token expires, so the operator has a full working day to
+    /// notice the ERROR log line and act before a real outage.
+    ///
+    /// Any renewal failure is logged at ERROR with a distinctive message
+    /// (`openbao token renewal FAILED`) so alerting can grep for it; see
+    /// task #11 for the alert-wiring work that lifts this from "a log
+    /// line" to "a page."
+    pub fn spawn_renew_loop(self: Arc<Self>) {
+        tokio::spawn(async move {
+            // Skip the immediate fire so startup logs aren't noisy and the
+            // first renew lands 6h in (matching the cadence the operator
+            // sees after that).
+            let mut tick = tokio::time::interval(Duration::from_secs(6 * 3600));
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                match self.renew_self().await {
+                    Ok(()) => tracing::info!("openbao token renewed"),
+                    Err(e) => tracing::error!(
+                        error = %e,
+                        "openbao token renewal FAILED — token will expire within 72h"
+                    ),
+                }
+            }
+        });
+    }
 }
 
 fn key_type_slug(k: &KeyType) -> String {
