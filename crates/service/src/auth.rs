@@ -24,7 +24,7 @@ const HEADER: &str = "X-Raetia-Key";
 
 /// Paths that are intentionally unauthenticated even for POST, because they
 /// must be usable by independent callers (verifiers, auditors, counterparties).
-const PUBLIC_POST_PATHS: &[&str] = &["/v1/verify-signature"];
+const PUBLIC_POST_PATHS: &[&str] = &["/v1/verify-signature", "/v1/verify-cert-chain"];
 
 pub async fn require_write_key(
     State(state): State<AppState>,

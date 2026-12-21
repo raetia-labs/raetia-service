@@ -238,6 +238,217 @@ fn extract_lei_from_subject(cert: &X509Certificate) -> Option<String> {
     None
 }
 
+// ===========================================================================
+// Phase B·E1a Stage 4 — JSON-friendly cert inspection + chain verification.
+//
+// The CLI (crates/cli/src/commands/ca.rs) has the same functions in a
+// standalone form for `raetiactl ca show` / `ca verify`. The pair here is the
+// server-side mirror used by:
+//
+//   * `routes/keys::{list, get_one}` — attaches `cert_info` to every key
+//     response that has an attached cert, so the demo page and any pilot
+//     reading `/v1/keys` gets the parsed fields without re-implementing
+//     X.509 in JavaScript.
+//   * `routes/verify_cert_chain::verify` — unauth `POST /v1/verify-cert-chain`
+//     that the demo's counterparty modal (and any outside verifier) calls
+//     to prove a presented leaf chains to the Raetia Root.
+//
+// Having two copies feels wrong; it isn't. The CLI has to compile without
+// pulling in the service, and the service can't take a dep on the CLI. A
+// shared sub-crate is the right fix if either implementation ever needs to
+// grow materially — tracked for Phase C (`crates/raetia-crypto` extraction).
+// ===========================================================================
+//
+// `chrono::{DateTime, Utc}` is already imported higher up by the Stage 2C
+// cert-issuance code, so we only pull in the new deps this section adds.
+
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use serde::Serialize;
+
+/// Ed25519 SubjectPublicKeyInfo algorithm OID (RFC 8410) — the only algorithm
+/// the Raetia PKI issues for tenant certs in Phase A/B. Chain verification
+/// refuses anything else.
+const ED25519_OID: &str = "1.3.101.112";
+
+/// Parsed, JSON-serializable view of an X.509 certificate.
+///
+/// Matches `raetiactl ca show --json` field-for-field so a pilot grep'ing a
+/// server JSON response against a CLI JSON dump sees the same keys.
+#[derive(Debug, Clone, Serialize)]
+pub struct CertInspection {
+    pub subject: String,
+    pub issuer: String,
+    /// Hex-encoded, uppercase, colon-separated (`DE:AD:BE:EF`) — matches the
+    /// shape pilots pin.
+    pub serial_hex: String,
+    pub not_before: DateTime<Utc>,
+    pub not_after: DateTime<Utc>,
+    /// SHA-256 of the DER bytes, in the same `AA:BB:…` form as `serial_hex`.
+    pub fingerprint_sha256: String,
+    /// GLEIF LEI extracted from the subject `organizationIdentifier`
+    /// (ETSI EN 319 412-1, `LEIXG-<lei>`). None if the cert has no such RDN.
+    pub lei: Option<String>,
+}
+
+pub fn inspect_cert_pem(pem: &str) -> Result<CertInspection> {
+    let (_, pem_block) =
+        parse_x509_pem(pem.as_bytes()).map_err(|e| anyhow!("cert PEM parse: {e}"))?;
+    let (_, cert) = X509Certificate::from_der(&pem_block.contents)
+        .map_err(|e| anyhow!("cert DER parse: {e}"))?;
+
+    Ok(CertInspection {
+        subject: cert.subject().to_string(),
+        issuer: cert.issuer().to_string(),
+        serial_hex: colon_upper_hex(cert.raw_serial()),
+        not_before: asn1_to_chrono(&cert.validity().not_before)?,
+        not_after: asn1_to_chrono(&cert.validity().not_after)?,
+        fingerprint_sha256: fingerprint_sha256(&pem_block.contents),
+        lei: extract_lei_from_subject(&cert),
+    })
+}
+
+/// Outcome of verifying a leaf cert against a given Raetia Root CA.
+///
+/// `valid` is the top-level verdict. `reason` is None iff `valid == true`.
+/// `leaf` and `ca` are the parsed views of both certs (same shape as a
+/// response from `routes/keys::get_one`'s `cert_info`), so a UI can display
+/// both without a second parse call.
+#[derive(Debug, Clone, Serialize)]
+pub struct VerifyChainOutcome {
+    pub valid: bool,
+    pub reason: Option<String>,
+    pub leaf: CertInspection,
+    pub ca: CertInspection,
+}
+
+/// Verify a leaf PEM against the loaded Raetia Root CA. Mirrors
+/// `crates/cli/src/commands/ca.rs::verify_chain` — DN match, validity window,
+/// Ed25519 signature over `tbs_certificate.as_ref()` against the CA SPKI.
+/// Richer policy enforcement (key usage, EKU, name constraints, path length)
+/// stays in `TrustAnchors::verify_tenant_cert` and is lifted into this path
+/// in task #8.
+pub fn verify_leaf_against_ca(leaf_pem: &str, ca: &RaetiaCa) -> Result<VerifyChainOutcome> {
+    let (_, leaf_block) =
+        parse_x509_pem(leaf_pem.as_bytes()).map_err(|e| anyhow!("leaf PEM parse: {e}"))?;
+    let (_, leaf) = X509Certificate::from_der(&leaf_block.contents)
+        .map_err(|e| anyhow!("leaf DER parse: {e}"))?;
+
+    let ca_pem = ca.root_cert_pem();
+    let (_, ca_block) =
+        parse_x509_pem(ca_pem.as_bytes()).map_err(|e| anyhow!("CA PEM parse: {e}"))?;
+    let (_, ca_cert) =
+        X509Certificate::from_der(&ca_block.contents).map_err(|e| anyhow!("CA DER parse: {e}"))?;
+
+    let leaf_info = CertInspection {
+        subject: leaf.subject().to_string(),
+        issuer: leaf.issuer().to_string(),
+        serial_hex: colon_upper_hex(leaf.raw_serial()),
+        not_before: asn1_to_chrono(&leaf.validity().not_before)?,
+        not_after: asn1_to_chrono(&leaf.validity().not_after)?,
+        fingerprint_sha256: fingerprint_sha256(&leaf_block.contents),
+        lei: extract_lei_from_subject(&leaf),
+    };
+    let ca_info = CertInspection {
+        subject: ca_cert.subject().to_string(),
+        issuer: ca_cert.issuer().to_string(),
+        serial_hex: colon_upper_hex(ca_cert.raw_serial()),
+        not_before: asn1_to_chrono(&ca_cert.validity().not_before)?,
+        not_after: asn1_to_chrono(&ca_cert.validity().not_after)?,
+        fingerprint_sha256: fingerprint_sha256(&ca_block.contents),
+        lei: extract_lei_from_subject(&ca_cert),
+    };
+
+    let fail = |reason: String| -> VerifyChainOutcome {
+        VerifyChainOutcome {
+            valid: false,
+            reason: Some(reason),
+            leaf: leaf_info.clone(),
+            ca: ca_info.clone(),
+        }
+    };
+
+    // 1. Issuer DN of the leaf must equal the subject DN of the CA.
+    if leaf.issuer().to_string() != ca_cert.subject().to_string() {
+        return Ok(fail(format!(
+            "leaf issuer DN does not match CA subject DN (leaf.issuer={}, ca.subject={})",
+            leaf.issuer(),
+            ca_cert.subject()
+        )));
+    }
+
+    // 2. Validity window.
+    let now = Utc::now();
+    if now < leaf_info.not_before {
+        return Ok(fail(format!(
+            "leaf not yet valid (notBefore={})",
+            leaf_info.not_before.to_rfc3339()
+        )));
+    }
+    if now > leaf_info.not_after {
+        return Ok(fail(format!(
+            "leaf expired (notAfter={})",
+            leaf_info.not_after.to_rfc3339()
+        )));
+    }
+
+    // 3. Signature. Ed25519 only.
+    let ca_alg = ca_cert.public_key().algorithm.algorithm.to_id_string();
+    if ca_alg != ED25519_OID {
+        return Err(anyhow!(
+            "CA public key algorithm is {ca_alg}, expected Ed25519 ({ED25519_OID})"
+        ));
+    }
+    let ca_pubkey_bytes: &[u8] = &ca_cert.public_key().subject_public_key.data;
+    let ca_pubkey_32: [u8; 32] = ca_pubkey_bytes
+        .try_into()
+        .map_err(|_| anyhow!("CA Ed25519 public key is not 32 bytes"))?;
+    let verifying_key = VerifyingKey::from_bytes(&ca_pubkey_32)
+        .map_err(|e| anyhow!("CA Ed25519 public key decode: {e}"))?;
+
+    let sig_bytes: &[u8] = &leaf.signature_value.data;
+    let sig_64: [u8; 64] = sig_bytes
+        .try_into()
+        .map_err(|_| anyhow!("leaf signature is not 64 bytes (Ed25519 expected)"))?;
+    let signature = Signature::from_bytes(&sig_64);
+
+    if verifying_key
+        .verify(leaf.tbs_certificate.as_ref(), &signature)
+        .is_err()
+    {
+        return Ok(fail(
+            "Ed25519 signature on leaf does not verify under CA public key".to_string(),
+        ));
+    }
+
+    Ok(VerifyChainOutcome {
+        valid: true,
+        reason: None,
+        leaf: leaf_info,
+        ca: ca_info,
+    })
+}
+
+// ---- small helpers, duplicate of the CLI's for the reasons above ---------
+
+fn colon_upper_hex(bytes: &[u8]) -> String {
+    let hex = hex::encode_upper(bytes);
+    hex.as_bytes()
+        .chunks(2)
+        .map(|c| std::str::from_utf8(c).unwrap_or("??"))
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+fn fingerprint_sha256(der: &[u8]) -> String {
+    colon_upper_hex(&Sha256::digest(der))
+}
+
+fn asn1_to_chrono(t: &x509_parser::time::ASN1Time) -> Result<DateTime<Utc>> {
+    let ts = t.timestamp();
+    DateTime::<Utc>::from_timestamp(ts, 0)
+        .ok_or_else(|| anyhow!("ASN.1 timestamp {ts} out of chrono range"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

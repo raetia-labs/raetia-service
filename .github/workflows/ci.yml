@@ -509,16 +509,24 @@ jobs:
         run: |
           set -euo pipefail
           # Pull the sentinel key's cert via `key cert --pem`. If the
-          # sentinel is from before Stage 2C landed, `key cert` prints
-          # the "no cert attached" error and exits non-zero — don't fail
-          # the build for that, just skip this step.
-          if ! ./target/release/raetiactl key cert --pem ${{ secrets.SMOKE_KEY_ID }} \
+          # sentinel is from before Stage 2C landed, `key cert` prints a
+          # "has no cert attached" message and exits non-zero — that one
+          # specific case is a legitimate skip. Any OTHER failure (404,
+          # 5xx, serialization error, …) is a real regression and MUST
+          # go red: the Stage 3B route bug hid for days behind a blanket
+          # "any failure → skip" shape here.
+          if ./target/release/raetiactl key cert --pem ${{ secrets.SMOKE_KEY_ID }} \
                 > /tmp/sentinel-leaf.pem 2>/tmp/cert-err; then
-            echo "skipped — sentinel key has no cert attached:"
+            ./target/release/raetiactl ca verify --cert-file /tmp/sentinel-leaf.pem
+          else
+            if grep -q "has no cert attached" /tmp/cert-err; then
+              echo "skipped — sentinel key has no cert attached (pre-Stage-2C)"
+              exit 0
+            fi
+            echo "::error::raetiactl key cert failed with an unexpected error:"
             cat /tmp/cert-err
-            exit 0
+            exit 1
           fi
-          ./target/release/raetiactl ca verify --cert-file /tmp/sentinel-leaf.pem
 
   db-tamper-smoke:
     # Tier-2 smoke: the chain-correctness regression check. SSHes into the

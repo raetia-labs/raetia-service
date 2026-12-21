@@ -1,6 +1,6 @@
 # Raetia — architecture
 
-> As-built at the end of Phase B · E1a Stage 3B. Where the design points
+> As-built at the end of Phase B · E1a Stage 4. Where the design points
 > ahead (Phase B · E3 vLEI, Phase C QTSP, etc.) the forward-looking piece
 > is marked explicitly so readers can tell what is live from what is
 > planned.
@@ -73,6 +73,7 @@ identity binding at tenant-creation time.
 | `routes/keys` | `POST /v1/keys` creates an Ed25519 key in OpenBao transit AND issues a tenant X.509 cert via `pki::issue_cert_for_key` (best-effort — a cert-issuance failure does not fail the key creation). `GET /v1/keys` lists and surfaces `cert_pem` / `cert_serial_hex` / `cert_not_after` / `cert_issuer_kind`. `GET /v1/keys/{key_id}` returns one row (same shape) for `raetiactl key cert` and task #7's demo cert-viewer modal. |
 | `routes/sign` | `POST /v1/sign`, `GET /v1/events`, `GET /v1/verify`. Sign appends a hash-chained event (see §4.3). |
 | `routes/verify_signature` | `POST /v1/verify-signature` — unauth, counterparty-facing, verifies a signature against a stored public key using `ed25519-dalek`. |
+| `routes/verify_cert_chain` | `POST /v1/verify-cert-chain` — unauth, verifies a presented leaf certificate chains to the loaded Raetia Root CA via `pki::verify_leaf_against_ca`. Called by the demo counterparty modal and by anyone standing up their own trust-chain verifier. 503 if the service instance has no CA loaded. |
 | `routes/well_known` | `GET /.well-known/raetia-ca-root.pem` — unauth, cacheable, serves the Raetia Root CA with a SHA-256 fingerprint response header. Public trust-anchor discovery for pilots and tooling. |
 | `routes/demo` | `POST /v1/demo/sandbox/provision`, `POST /v1/demo/sandbox/reset`. Gated behind the `demo` Cargo feature. |
 | `auth.rs` | Middleware enforcing `X-Raetia-Key` on mutating methods. `verify-signature` is exempted. |
@@ -429,8 +430,25 @@ shape for the endpoints we rely on today.)
 - `GET /v1/keys/{key_id}` (NO auth, read)
   - 200 → single `KeySummary` with the same shape as a list row,
     including optional `cert_pem` / `cert_serial_hex` /
-    `cert_not_after` / `cert_issuer_kind`.
+    `cert_not_after` / `cert_issuer_kind` / `cert_info`. The parsed
+    `cert_info` object carries `subject`, `issuer`, `serial_hex`,
+    `not_before`, `not_after`, `fingerprint_sha256`, `lei` (when the
+    cert carries an ETSI 319 412-1 `organizationIdentifier`).
   - 404 → `{"error":"key <id> not found"}`.
+
+### Trust-chain verification (public)
+
+- `POST /v1/verify-cert-chain` (NO auth)
+  - Body: `{cert_pem}`
+  - 200 → `{valid, reason?, leaf: CertInspection, ca: CertInspection}` —
+    both parsed, so a UI can render subject/issuer/LEI/fingerprint for
+    both the leaf and the anchor without a second round-trip.
+  - 400 → `{"error":"cert chain verification failed: <reason>"}` for
+    cert PEM that does not parse at all. A cert that parses but does
+    not chain still returns 200 with `valid: false, reason: "…"`.
+  - 503 → `{"error":"Raetia Root CA is not loaded on this instance"}`
+    when `state.ca == None`. Matches the degraded path on
+    `/.well-known/raetia-ca-root.pem`.
   - 200 → list of `{key_id, tenant_id, kty, purpose, status, openbao_ref, created_at, cert_pem?, cert_serial_hex?, cert_not_after?, cert_issuer_kind?}`.
   - `cert_issuer_kind` is one of `"raetia-root" | "vlei-qvi" | "external"`.
 
@@ -621,12 +639,12 @@ the signer's Ed25519 public key.
 
 - **Phase A** — PoC. Done.
 - **Phase B · E1a** — self-operated CA + tenant X.509 certs (ETSI
-  subject). Stages 1, 2A, 2B, 2C, 3A shipped. Stage 3B shipped:
-  `raetiactl ca show`, `raetiactl ca verify`, `raetiactl key cert <id>`
-  against `GET /v1/keys/{key_id}` + `GET /.well-known/raetia-ca-root.pem`.
-  Remaining: task #7 (demo UI cert viewer + chain-verify step in the
-  counterparty-receiver modal), task #8 (smoke extension for cert +
-  `docs/eidas/pki.md`).
+  subject). Stages 1, 2A, 2B, 2C, 3A, 3B shipped. Stage 4 shipped:
+  demo UI cert viewer modal on each signer card + chain-verify step in
+  the counterparty-receiver modal, backed by `pki::inspect_cert_pem`,
+  `pki::verify_leaf_against_ca`, `cert_info` on `GET /v1/keys/{id}`,
+  and `POST /v1/verify-cert-chain`. Remaining: task #8
+  (smoke extension for cert + `docs/eidas/pki.md`).
 - **Phase B · E2** — RFC 3161 qualified timestamps from a QTSP (Swisscom
   Trust Services likely). Each sign event gets a TSA token; signatures
   become LTV-ready.
