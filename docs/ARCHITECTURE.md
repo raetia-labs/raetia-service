@@ -7,7 +7,10 @@
 >
 > Sibling docs: [`BUILD-LOG.md`](./BUILD-LOG.md) (session-by-session
 > history), [`DEPLOY.md`](./DEPLOY.md) (VPS runbook: what we ran on the
-> live host, in order, plus day-to-day ops and gotchas).
+> live host, in order, plus day-to-day ops and gotchas),
+> [`FUTURE-EXTENSIONS.md`](./FUTURE-EXTENSIONS.md) (parked product
+> directions for after the intended product ships and an investor is
+> in — not an active roadmap).
 
 ---
 
