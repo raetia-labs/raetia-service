@@ -464,6 +464,7 @@ jobs:
     if: failure() && github.ref == 'refs/heads/main' && github.event_name == 'push'
     runs-on: ubuntu-24.04
     steps:
+      - uses: actions/checkout@v7
       - name: ssh into VPS, roll back to previous image
         uses: appleboy/ssh-action@v1
         with:
@@ -488,6 +489,18 @@ jobs:
             docker compose -f compose/docker-compose.yml --env-file .env up -d service
             docker compose -f compose/docker-compose.yml --env-file .env ps service
             echo "rollback complete — service is now running the previous image"
+
+      # Phase B·O task #13 — verify the restored image actually brought
+      # the service back. On 2026-12-22 the rollback ran, restored the
+      # previous digest, and reported success while the service stayed
+      # 502-ing behind Caddy because the failure was environmental
+      # (sealed OpenBao) not image-related. Polling /health and failing
+      # the job if it never recovers makes the escalation path honest:
+      # GitHub's failed-workflow email tells the operator "rollback
+      # restored the image but service is still unhealthy" instead of
+      # a misleading green rollback.
+      - name: verify restored service is healthy
+        run: bash scripts/wait-for-service-health.sh https://api.raetia.swiss/health 24 5
 
   cli-smoke:
     # Exercises the raetiactl binary itself against the same sentinel the

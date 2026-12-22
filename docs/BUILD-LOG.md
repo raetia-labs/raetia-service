@@ -999,6 +999,59 @@ and the pin check turns on retroactively.
 
 ---
 
+### Session · Phase B·O #13 — rollback workflow health-check
+
+**What:** closes the honesty gap in the rollback job surfaced by the
+2026-12-22 sealed-vault incident. Rollback now polls `/health` after
+restoring the previous image and fails the workflow if the service
+never returns 2xx, so GitHub's failed-run email actually fires when a
+rollback didn't recover the service.
+
+**How:**
+
+Two files:
+
+1. `scripts/wait-for-service-health.sh` — new. Takes a URL, optional
+   max-attempts and interval-seconds. Polls with `curl -sS -o /dev/null
+   -w '%{http_code}'`, treating transport failures as 000 (keep
+   retrying within budget, like any non-2xx), returns 0 on the first
+   2xx, exits 1 with a `::error::` annotation if the full budget runs
+   out. Standalone script so the logic can be tested without triggering
+   a rollback:
+
+   ```
+   ./scripts/wait-for-service-health.sh https://api.raetia.swiss/health 3 1   # green
+   ./scripts/wait-for-service-health.sh https://httpstat.us/503        3 1    # red
+   ```
+
+   Default budget is 24 attempts × 5s ≈ 2 min — enough for `docker
+   compose up -d service` to settle without flagging a transient port
+   bind delay; tight enough that the operator isn't left guessing for
+   10 minutes whether rollback worked.
+
+2. `.github/workflows/ci.yml` — new step in the rollback job after
+   the SSH-ed `docker compose up` that invokes the script against
+   `https://api.raetia.swiss/health`. Also added `actions/checkout@v7`
+   as the first step since the rollback job previously had none
+   (SSH-only, no files from the repo were needed).
+
+**Lesson:** "job reports success" is not the same as "the system
+recovered." Distinguishing the two in the pipeline itself means the
+GitHub failed-workflow email actually fires for real incidents
+instead of silently hiding them behind a misleading green. The 15
+lines of YAML here are the exact pattern used to cover that gap in
+every production CI chain worth imitating.
+
+**Side effect:** rollback job will take ~up to 2 extra minutes on
+failure cases, which is fine since those cases need the extra time
+anyway for the operator to see the escalation. Success cases
+(service recovers within a few seconds) see no appreciable change
+because the script exits at the first 2xx.
+
+**Git:** `ci(rollback): verify restored service is healthy, escalate if not (task #13)`.
+
+---
+
 ### Incident + fix · OpenBao sealed → service crash-loop (task #12)
 
 **Symptom:** on 2026-12-22, ~10 minutes after PR #19 merge-to-main
