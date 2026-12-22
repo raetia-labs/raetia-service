@@ -1,0 +1,46 @@
+# smoke-live — on-demand live-service smoke
+#
+# Lets the operator trigger scripts/smoke.sh against api.raetia.swiss
+# from the GitHub Actions UI (Actions → smoke-live → Run workflow) or
+# via `gh workflow run smoke-live.yml`. Uses the same SMOKE_* secrets
+# the push-to-main `smoke` job uses, so it exercises the real sentinel
+# and the live chain.
+#
+# This is the "I want to prove the service is healthy without pushing a
+# commit" path. Common uses:
+#   - after a token rotation or OpenBao unseal, re-confirm /sign still
+#     works end-to-end;
+#   - after a Caddy or compose change on the VPS;
+#   - before showing the demo to a pilot, to catch a silent regression.
+
+name: smoke-live
+
+on:
+  workflow_dispatch:
+    inputs:
+      note:
+        description: "optional note (shows in run title; purely cosmetic)"
+        required: false
+        default: ""
+
+concurrency:
+  group: smoke-live
+  cancel-in-progress: false
+
+jobs:
+  smoke:
+    name: smoke (live vps)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: install jq
+        run: command -v jq >/dev/null || sudo apt-get update && sudo apt-get install -y jq
+      - name: run smoke
+        env:
+          SMOKE_URL:            https://api.raetia.swiss
+          SMOKE_WRITE_KEY:      ${{ secrets.SMOKE_WRITE_KEY }}
+          SMOKE_TENANT_ID:      ${{ secrets.SMOKE_TENANT_ID }}
+          SMOKE_KEY_ID:         ${{ secrets.SMOKE_KEY_ID }}
+          SMOKE_CA_FINGERPRINT: ${{ secrets.SMOKE_CA_FINGERPRINT }}
+        run: bash scripts/smoke.sh
