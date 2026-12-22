@@ -135,13 +135,15 @@ jobs:
           "${EXEC_ROOT[@]}" bao secrets enable pki
           "${EXEC_ROOT[@]}" bao secrets tune -max-lease-ttl=87600h pki
 
-          # 2. Submit cert+key as a bundle via a file in the container.
+          # 2. Submit cert+key as a bundle via STDIN — keeps the CA private
+          #    key off any filesystem (both runner and container). The
+          #    openbao container runs as a non-root UID, so `docker cp`
+          #    would land a file we couldn't later delete; piping through
+          #    `docker exec -i` + `pem_bundle=-` leaves nothing behind.
           cat /tmp/raetia-pki/raetia-ca-root.pem \
-              /tmp/raetia-pki/raetia-ca-root.key.pem > /tmp/pki-bundle.pem
-          docker cp /tmp/pki-bundle.pem openbao:/pki-bundle.pem
-          rm -f /tmp/pki-bundle.pem
-          "${EXEC_ROOT[@]}" sh -c \
-            'bao write pki/config/ca pem_bundle=@/pki-bundle.pem && rm /pki-bundle.pem'
+              /tmp/raetia-pki/raetia-ca-root.key.pem \
+            | docker exec -i -e BAO_ADDR=http://127.0.0.1:8200 -e BAO_TOKEN=root openbao \
+                bao write pki/config/ca pem_bundle=-
 
           # 3. Write the tenant-signer role — shape mirrors
           #    raetia-deploy/scripts/openbao-pki-init.sh.
