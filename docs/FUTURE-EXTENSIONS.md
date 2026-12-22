@@ -155,7 +155,63 @@ These do not reverse the direction; they do shape how it is pitched.
 
 ---
 
-## 5. What this document is NOT
+## 5. Parked — Gaia-X alignment (trigger: FIWARE DSC integration)
+
+**Status: parked with a specific trigger, not an open question.**
+
+Gaia-X (European federated-data-infrastructure initiative with its
+own Trust Framework, GXDCH clearing house, and VC-based participant
+credentials) overlaps with Raetia's identity-and-signing surface —
+every Gaia-X participant needs a verifiable legal-entity identity
+with an LEI binding and a public key, which is literally what a
+Raetia tenant is. But the two systems live at different layers:
+Gaia-X is about data federation and sovereignty, Raetia is about
+sender authentication and provenance.
+
+**The decision: do nothing for Gaia-X alignment until Raetia starts
+integrating with the FIWARE Data Space Connector (DSC).** DSC is the
+reference connector for FIWARE-aligned data spaces, which are
+themselves adjacent-to / overlapping-with Gaia-X data spaces. The
+moment Raetia is contributing a DSC integration — as the identity
+source, the signing anchor, or as part of a dataspace-connector
+bundle — Gaia-X buyers will ask whether our participant credentials,
+DIDs, and compliance claims line up with the Gaia-X Trust Framework.
+That is the time to answer, not before.
+
+**What alignment would mean when we get there:**
+
+- A thin interop layer: `/v1/verify-cert-chain` grows an alternate
+  input shape that accepts a W3C Verifiable Credential (JSON-LD with
+  a proof block) wrapping a Raetia leaf cert. Same chain verification,
+  different envelope.
+- `did:web` document per tenant, published alongside the GLEIF record
+  pointer, that lists the Raetia-issued public key as a verification
+  method. This lets Gaia-X participants reference the Raetia key by
+  DID without us becoming a Gaia-X-native issuer.
+- A short companion doc under `docs/eidas/` (likely
+  `docs/eidas/gaia-x-interop.md`) explaining how a Gaia-X data space
+  participant uses Raetia as their identity source and signing anchor,
+  mapping each Gaia-X compliance claim to a Raetia-side surface.
+- Only if a specific DSC integration partner asks for it: file for
+  Gaia-X Digital Clearing House (GXDCH) conformity assessment. This
+  is non-trivial and should ride a signed contract, not speculation.
+
+**What alignment deliberately will NOT mean, in any scenario:**
+
+- Rebuilding issuance around DID methods and VC lifecycle. Raetia
+  stays X.509-rooted; Gaia-X envelope wraps Raetia output.
+- Pursuing own Gaia-X Trust Framework participant-service-provider
+  status. We serve Gaia-X participants; we are not a Gaia-X provider
+  ourselves.
+
+**Where this is tracked:** `/projects/.../areas/raetia-strategy.md`
+carries the sequencing rule; this document carries the shape. When
+Track N · N3 (FIWARE DSC adjacency work) reaches planning, re-read
+this section before the first implementation decision.
+
+---
+
+## 6. What this document is NOT
 
 - Not a product commitment.
 - Not a roadmap entry.

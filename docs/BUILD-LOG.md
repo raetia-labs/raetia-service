@@ -999,6 +999,77 @@ and the pin check turns on retroactively.
 
 ---
 
+### Session · PKI task #8 — smoke cert coverage + `docs/eidas/pki.md`
+
+**What:** closes Phase B · E1a. Two deliverables:
+
+1. `scripts/smoke.sh` gains steps 10–11, tier-A cert coverage:
+   - **10.a** sentinel key row carries `cert_pem` + `cert_info`.
+   - **10.b** `POST /v1/verify-cert-chain` on the sentinel leaf
+     returns `valid: true` and `ca.fingerprint_sha256` matches the
+     one served by step 9's `/.well-known` — catches silent drift
+     between the two surfaces.
+   - **10.c** disposable foreign Ed25519 self-signed cert (built on
+     the fly with `openssl genpkey` + `openssl req -x509`) is
+     correctly rejected. Proves the service doesn't rubber-stamp any
+     well-formed cert.
+   - **11** unparseable PEM returns `400` with a structured
+     `{error: "..."}` body — distinguishes input hygiene from a
+     legitimate chain failure.
+
+2. `docs/eidas/pki.md` (new): regulator-facing writeup of the
+   Phase B · E1a-as-built PKI. Covers the Raetia Root CA
+   (Ed25519/10-year/dual on-disk + OpenBao PKI storage), tenant certs
+   (ETSI EN 319 412-1 subject encoding with `LEIXG-<lei>`), the
+   issuance flow (tenant never exports private key; service never
+   touches CA private key), the three verification surfaces (CLI
+   offline, CLI over well-known, HTTP), the five known gaps for Phase
+   B · H / E2 / E3 / C / D, and a standards-mapping table. Section 10
+   is a change log so future audits can trace which version of this
+   document applies to any given deployment.
+
+**How:**
+
+- Smoke step 10 pulls `cert_pem` off the sentinel key row, builds a
+  verify body with `jq -cn --arg pem "$CERT_PEM" '{cert_pem: $pem}'`,
+  parses the response via `jq -e '.valid == true'`. For the negative
+  test the foreign CA + cert are generated into `mktemp -d`, cleaned
+  up with `rm -rf`, and sent via the same path.
+- Step 11 uses the `curl -s -o /tmp/vcc-bad -w '%{http_code}'` pattern
+  (the one task #10 formalises) to capture status and body separately
+  on the bad-PEM probe. This also serves as a working example for #10
+  — once that task extends the pattern to the earlier steps, the
+  "silent exit 22" ambiguity goes away for good.
+- `docs/eidas/pki.md` is hand-written, no templates. The intended
+  reader is a conformance assessor, a regulated-industry buyer's
+  security team, or a counsel doing due diligence. Honest about what
+  Raetia is not (not qualified, no CRL, on-disk CA key in Phase B);
+  specific about the forward path (Phase B · H revocation, E2 TSA, E3
+  vLEI, C HSM + QVI/QTSP, D accreditation) so the reader can map the
+  current state to the intended future state without inference.
+- `ARCHITECTURE.md`: sibling-docs pointer updated, roadmap line
+  rewritten to "Phase B · E1a **complete**" with the known LEI-RDN
+  gap tracked as Stage 5.
+
+**Lesson:** the two-way interplay between smoke and docs is cheap and
+honest. Step 10.b's fingerprint-match assertion is a regression gate
+for the same byte-sequence invariant the `eidas/pki.md §3.2` pinning
+story depends on. If one side ever drifts, the smoke goes red before
+a pilot calls us about it. For a regulator-facing document, that
+single sentence — "we assert this invariant on every deploy; here is
+the test" — carries more weight than ten pages of prose.
+
+**Side effect:** step 10.c synthesises an Ed25519 keypair + cert per
+smoke run. One `openssl genpkey` + `openssl req -x509` is ~100 ms, so
+runtime cost is negligible, and no key material persists on the host
+beyond the step. Cleanup is unconditional (`rm -rf "$FOREIGN_DIR"`)
+before the request goes out so an exit between generation and send
+doesn't leak material into the runner's filesystem.
+
+**Git:** `feat(pki): close Phase B·E1a — smoke tier-A cert coverage + docs/eidas/pki.md`.
+
+---
+
 ### Incident · Stage 3B route syntax (`{key_id}` vs `:key_id`) silently 404-ing
 
 **Symptom:** after Stage 3B merged and the service deployed, the live
@@ -1321,6 +1392,9 @@ plan, which it should have been from the start.
 - Phase B · E1a Stage 4: **shipped** (demo cert viewer modal on signer
   cards + chain-verify step in counterparty modal, backed by
   `POST /v1/verify-cert-chain` + `cert_info` on `GET /v1/keys/{id}`).
+- Phase B · E1a: **complete.** Task #8 closed with smoke steps 10–11
+  and `docs/eidas/pki.md`. Known Stage 5 gap: `LEIXG-<lei>` RDN not
+  populated on sandbox leaves (documented in `eidas/pki.md §7`).
 - Demo at `demo.raetia.swiss`: **live**, password-gated, `noindex`,
   four scenarios, per-user sandboxes, inspector, GLEIF modal,
   counterparty receiver modal.
@@ -1333,7 +1407,8 @@ plan, which it should have been from the start.
 
 | # | Task | Status |
 | --- | --- | --- |
-| #8 | Smoke extension for certs + `docs/eidas/pki.md` writeup | Next session (last E1a item) |
+| — | ~~#8 Smoke extension for certs + `docs/eidas/pki.md` writeup~~ | **Shipped — Phase B·E1a complete** |
+| Stage 5 | `LEIXG-<lei>` RDN on sandbox leaves (thread `TenantCsrIdentity.lei` through sandbox provisioning) | Optional follow-up |
 | #9 | Phase B·O — align smoke-bootstrap.sh default LEI with smoke.sh step 7 | Small cleanup |
 | #10 | Phase B·O — smoke.sh observability: capture HTTP status + body on curl -sf failures | Small cleanup |
 | #2 | Track N · N1 — NGSI-LD envelope on `POST /v1/sign` | After Phase B·E1a |

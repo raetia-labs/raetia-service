@@ -109,8 +109,12 @@ jobs:
         run: |
           mkdir -p /tmp/raetia-pki
           openssl genpkey -algorithm ed25519 -out /tmp/raetia-pki/raetia-ca-root.key.pem
+          # 10 years so it outlives the 2-year tenant-signer leaves — the
+          # PKI engine refuses to sign a leaf whose notAfter extends past
+          # the CA's own expiry. Mirrors the production VPS Root CA's
+          # validity so pr-smoke's issuance path matches production.
           openssl req -x509 -new -key /tmp/raetia-pki/raetia-ca-root.key.pem \
-            -out /tmp/raetia-pki/raetia-ca-root.pem -days 30 \
+            -out /tmp/raetia-pki/raetia-ca-root.pem -days 3650 \
             -subj "/C=CH/O=Raetia Labs AG/CN=Raetia CI Root CA" \
             -addext "basicConstraints=critical,CA:TRUE,pathlen:1" \
             -addext "keyUsage=critical,keyCertSign,cRLSign" \
@@ -119,6 +123,65 @@ jobs:
                  -noout -fingerprint -sha256 | awk -F= '{print $2}')
           echo "fingerprint=$FP" >> "$GITHUB_OUTPUT"
           echo "Root CA fingerprint: $FP"
+
+      - name: wire OpenBao PKI engine against the throwaway Root CA
+        # Dev-mode OpenBao gives us a known root token but doesn't mount the
+        # PKI engine. Without PKI, Stage 2C issuance silently falls back to
+        # "cert = None" and smoke step 10 fails with "no cert_pem". Set up
+        # the engine against the same disposable CA step 9 pins against, so
+        # the sentinel key provisioned next gets a cert and the full
+        # Stage 2C→3B→4 chain is exercised inside the runner.
+        run: |
+          set -euo pipefail
+          EXEC_ROOT=(docker exec -e BAO_ADDR=http://127.0.0.1:8200 -e BAO_TOKEN=root openbao)
+
+          # 1. Enable pki, tune the max-lease-ttl to match the 10-year root.
+          "${EXEC_ROOT[@]}" bao secrets enable pki
+          "${EXEC_ROOT[@]}" bao secrets tune -max-lease-ttl=87600h pki
+
+          # 2. Submit cert+key as a bundle via STDIN — keeps the CA private
+          #    key off any filesystem (both runner and container). The
+          #    openbao container runs as a non-root UID, so `docker cp`
+          #    would land a file we couldn't later delete; piping through
+          #    `docker exec -i` + `pem_bundle=-` leaves nothing behind.
+          cat /tmp/raetia-pki/raetia-ca-root.pem \
+              /tmp/raetia-pki/raetia-ca-root.key.pem \
+            | docker exec -i -e BAO_ADDR=http://127.0.0.1:8200 -e BAO_TOKEN=root openbao \
+                bao write pki/config/ca pem_bundle=-
+
+          # 3. Write the tenant-signer role — shape mirrors
+          #    raetia-deploy/scripts/openbao-pki-init.sh.
+          "${EXEC_ROOT[@]}" bao write pki/roles/tenant-signer \
+            allow_any_name=true \
+            enforce_hostnames=false \
+            allow_bare_domains=true \
+            server_flag=false \
+            client_flag=false \
+            code_signing_flag=false \
+            email_protection_flag=false \
+            key_type=any \
+            key_bits=0 \
+            signature_bits=0 \
+            use_csr_common_name=true \
+            use_csr_sans=true \
+            require_cn=true \
+            max_ttl=17520h \
+            ttl=17520h \
+            ou=Tenant \
+            organization='Raetia Labs AG' \
+            country=CH
+
+          # 4. Sanity: read the CA back from OpenBao and confirm it matches
+          #    the one we submitted. Drift here would mean the bundle parsed
+          #    wrong or the container has stale state.
+          OB_CA=$("${EXEC_ROOT[@]}" bao read -field=certificate pki/cert/ca)
+          OB_FP=$(printf '%s' "$OB_CA" \
+            | openssl x509 -noout -fingerprint -sha256 \
+            | awk -F= '{print $2}')
+          EXPECTED="${{ steps.ca.outputs.fingerprint }}"
+          [ "$OB_FP" = "$EXPECTED" ] \
+            || { echo "ERROR: OpenBao PKI fingerprint $OB_FP ≠ on-disk $EXPECTED"; exit 1; }
+          echo "OpenBao PKI engine ready, fingerprint $OB_FP"
 
       - name: build service (debug, demo feature)
         run: cargo build -p raetia-service --features demo

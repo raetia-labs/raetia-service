@@ -8,6 +8,9 @@
 > Sibling docs: [`BUILD-LOG.md`](./BUILD-LOG.md) (session-by-session
 > history), [`DEPLOY.md`](./DEPLOY.md) (VPS runbook: what we ran on the
 > live host, in order, plus day-to-day ops and gotchas),
+> [`eidas/pki.md`](./eidas/pki.md) (regulator-facing writeup of the
+> Raetia PKI — trust anchor, tenant cert subject encoding, issuance
+> and verification flows, standards alignment),
 > [`FUTURE-EXTENSIONS.md`](./FUTURE-EXTENSIONS.md) (parked product
 > directions for after the intended product ships and an investor is
 > in — not an active roadmap).
@@ -639,12 +642,15 @@ the signer's Ed25519 public key.
 
 - **Phase A** — PoC. Done.
 - **Phase B · E1a** — self-operated CA + tenant X.509 certs (ETSI
-  subject). Stages 1, 2A, 2B, 2C, 3A, 3B shipped. Stage 4 shipped:
-  demo UI cert viewer modal on each signer card + chain-verify step in
-  the counterparty-receiver modal, backed by `pki::inspect_cert_pem`,
-  `pki::verify_leaf_against_ca`, `cert_info` on `GET /v1/keys/{id}`,
-  and `POST /v1/verify-cert-chain`. Remaining: task #8
-  (smoke extension for cert + `docs/eidas/pki.md`).
+  subject). **Complete.** Stages 1, 2A, 2B, 2C, 3A, 3B, 4 shipped.
+  Task #8 closed with `scripts/smoke.sh` steps 10–11 (positive +
+  negative chain verify, input hygiene) and
+  [`eidas/pki.md`](./eidas/pki.md) (regulator-facing design doc).
+  One known gap tracked as Stage 5: `organizationIdentifier=LEIXG-<lei>`
+  RDN is populated on public-tenant leaves but not on sandbox leaves,
+  because sandbox provisioning doesn't thread `TenantCsrIdentity.lei`
+  through to issuance. Not a blocker for the demo narrative, documented
+  openly in `eidas/pki.md §7`.
 - **Phase B · E2** — RFC 3161 qualified timestamps from a QTSP (Swisscom
   Trust Services likely). Each sign event gets a TSA token; signatures
   become LTV-ready.

@@ -291,4 +291,80 @@ fi
 rm -f "$CA_HEADERS"
 echo "ok"
 
+# --- 10. tenant cert chain verification -------------------------------------
+# Three sub-checks make this step a full regression gate for
+# Phase B·E1a Stages 2C, 3B and 4:
+#   a) the sentinel key response carries both cert_pem and parsed cert_info
+#   b) that leaf verifies as valid via POST /v1/verify-cert-chain, with the
+#      reported CA fingerprint matching what /.well-known served in step 9
+#   c) a disposable foreign Ed25519 self-signed cert is rejected
+# A break in any of (a)(b)(c) means something regressed between issuance
+# and verification, which the end-user demo would show as a red chain.
+step "10. tenant cert chain verification"
+
+KEY_ROW=$(curl -sf --max-time 10 "$API/v1/keys/$SMOKE_KEY_ID")
+
+# (a) cert_pem + cert_info present.
+CERT_PEM=$(echo "$KEY_ROW" | jq -r '.cert_pem // empty')
+LEAF_FP=$(echo "$KEY_ROW" | jq -r '.cert_info.fingerprint_sha256 // empty')
+LEAF_ISSUER=$(echo "$KEY_ROW" | jq -r '.cert_info.issuer // empty')
+LEAF_SUBJECT=$(echo "$KEY_ROW" | jq -r '.cert_info.subject // empty')
+if [ -z "$CERT_PEM" ] || [ -z "$LEAF_FP" ]; then
+  echo "ERROR: GET /v1/keys/$SMOKE_KEY_ID has no cert_pem or cert_info"
+  echo "$KEY_ROW" | head -c 500
+  exit 1
+fi
+echo "  leaf subject = $LEAF_SUBJECT"
+echo "  leaf issuer  = $LEAF_ISSUER"
+echo "  leaf fp      = ${LEAF_FP:0:23}…"
+
+# (b) chain verifies as VALID. The CA fingerprint reported by the
+# verify endpoint must equal the fingerprint served by step 9's
+# /.well-known — otherwise one side has stale bytes.
+VERIFY_BODY=$(jq -cn --arg pem "$CERT_PEM" '{cert_pem: $pem}')
+VERIFY_RESP=$(curl -sf --max-time 10 -X POST "$API/v1/verify-cert-chain" \
+  -H "Content-Type: application/json" \
+  -d "$VERIFY_BODY")
+echo "$VERIFY_RESP" | jq -e '.valid == true' >/dev/null \
+  || { echo "ERROR: legitimate sentinel leaf reported as INVALID"; echo "$VERIFY_RESP"; exit 1; }
+CA_FP_FROM_VERIFY=$(echo "$VERIFY_RESP" | jq -r '.ca.fingerprint_sha256 // empty')
+[ "$CA_FP_FROM_VERIFY" = "$FP" ] \
+  || { echo "ERROR: CA fingerprint drift — /.well-known=$FP, verify.ca=$CA_FP_FROM_VERIFY"; exit 1; }
+echo "  chain = VALID, CA fp matches /.well-known ✓"
+
+# (c) a foreign Ed25519 self-signed cert must come back INVALID.
+# Generated on the fly so we don't ship a key around in repo secrets.
+FOREIGN_DIR=$(mktemp -d)
+openssl genpkey -algorithm ed25519 -out "$FOREIGN_DIR/k.pem" 2>/dev/null
+openssl req -x509 -new -key "$FOREIGN_DIR/k.pem" -out "$FOREIGN_DIR/c.pem" -days 1 \
+  -subj "/C=CH/O=ci-foreign/CN=raetia-ci-foreign" 2>/dev/null
+FOREIGN_PEM=$(cat "$FOREIGN_DIR/c.pem")
+rm -rf "$FOREIGN_DIR"
+
+FOREIGN_BODY=$(jq -cn --arg pem "$FOREIGN_PEM" '{cert_pem: $pem}')
+FOREIGN_RESP=$(curl -s --max-time 10 -X POST "$API/v1/verify-cert-chain" \
+  -H "Content-Type: application/json" \
+  -d "$FOREIGN_BODY")
+echo "$FOREIGN_RESP" | jq -e '.valid == false' >/dev/null \
+  || { echo "ERROR: foreign self-signed cert reported as VALID — chain check broken"; echo "$FOREIGN_RESP"; exit 1; }
+FOREIGN_REASON=$(echo "$FOREIGN_RESP" | jq -r '.reason // "no reason"')
+echo "  foreign cert correctly rejected: ${FOREIGN_REASON:0:70}"
+
+echo "ok"
+
+# --- 11. verify-cert-chain input hygiene ------------------------------------
+# Garbage-in → 400 with a structured error. Keeps us honest about the
+# parse path, which otherwise looks the same as a chain failure to a
+# distracted operator.
+step "11. POST /v1/verify-cert-chain with unparseable PEM — expect 400"
+BAD_STATUS=$(curl -s -o /tmp/vcc-bad -w '%{http_code}' --max-time 10 -X POST "$API/v1/verify-cert-chain" \
+  -H "Content-Type: application/json" \
+  -d '{"cert_pem":"-----BEGIN CERTIFICATE-----\nthis is not a cert\n-----END CERTIFICATE-----\n"}')
+[ "$BAD_STATUS" = "400" ] \
+  || { echo "ERROR: expected 400 on bogus PEM, got $BAD_STATUS. Body:"; head -c 400 /tmp/vcc-bad; echo; exit 1; }
+jq -e '.error' /tmp/vcc-bad >/dev/null \
+  || { echo "ERROR: 400 response did not carry an {error: ...} body"; head -c 400 /tmp/vcc-bad; exit 1; }
+rm -f /tmp/vcc-bad
+echo "ok"
+
 printf '\n✓ smoke passed\n'
