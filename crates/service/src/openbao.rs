@@ -72,6 +72,55 @@ impl OpenBao {
     /// Mount the transit engine at `transit/` if it isn't mounted yet.
     /// Idempotent — ignores "already in use".
     pub async fn ensure_transit_mounted(&self) -> Result<(), OpenBaoError> {
+        // Retry loop for "Vault is sealed" errors (Phase B·O #12). Prior
+        // behaviour was to fail hard, which turned a routine OpenBao
+        // restart into a service crash-loop and a 502 pager fire. Now the
+        // service waits — up to ~15 minutes with exponential backoff —
+        // for an operator to unseal, and self-recovers when they do. Any
+        // OTHER error path is still fatal; we don't want to mask a
+        // legitimately broken token or URL.
+        //
+        // Cap at 15 min total because longer than that suggests something
+        // bigger is wrong (operator missing, OpenBao data corruption,
+        // wrong unseal keys) and we'd rather fail loud for an external
+        // alerting path (openbao-renew-check + health probe) to pick up.
+        use std::time::Duration;
+
+        let mut delay = Duration::from_secs(5);
+        let max_delay = Duration::from_secs(60);
+        let total_budget = Duration::from_secs(15 * 60);
+        let started = std::time::Instant::now();
+
+        loop {
+            match self.try_mount_transit_once().await {
+                Ok(()) => return Ok(()),
+                Err(OpenBaoError::Api(msg)) if is_sealed_error(&msg) => {
+                    if started.elapsed() >= total_budget {
+                        return Err(OpenBaoError::Api(format!(
+                            "openbao still sealed after {}s — giving up so external \
+                             alerting can wake someone (last error: {msg})",
+                            total_budget.as_secs()
+                        )));
+                    }
+                    tracing::warn!(
+                        reason = %msg,
+                        retry_in_secs = delay.as_secs(),
+                        elapsed_secs = started.elapsed().as_secs(),
+                        "openbao is sealed — waiting to retry (unseal with \
+                         `docker exec -it raetia-openbao-1 sh /openbao/scripts/openbao-unseal.sh`)"
+                    );
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(max_delay);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Single attempt at mounting the transit engine. Returns Ok even on
+    /// benign "already mounted" / "permission denied" paths so callers
+    /// can treat success as "transit is usable."
+    async fn try_mount_transit_once(&self) -> Result<(), OpenBaoError> {
         use vaultrs::sys::mount;
 
         match mount::enable(&self.client, TRANSIT_MOUNT, "transit", None).await {
@@ -310,6 +359,15 @@ impl OpenBao {
             }
         });
     }
+}
+
+/// Does the error message from OpenBao indicate the vault is sealed?
+/// The string comes back inside a vaultrs APIError with status 503; we
+/// match the user-facing phrase since that's stable across OpenBao
+/// versions and matches what `bao status` prints.
+fn is_sealed_error(msg: &str) -> bool {
+    let m = msg.to_ascii_lowercase();
+    m.contains("vault is sealed") || m.contains("\"vault is sealed\"")
 }
 
 fn key_type_slug(k: &KeyType) -> String {

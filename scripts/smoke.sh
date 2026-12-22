@@ -20,6 +20,50 @@ set -euo pipefail
 : "${SMOKE_URL:?SMOKE_URL must be set}"
 : "${SMOKE_WRITE_KEY:?SMOKE_WRITE_KEY must be set}"
 : "${SMOKE_TENANT_ID:?SMOKE_TENANT_ID must be set}"
+
+# ----------------------------------------------------------------------------
+# HTTP helpers — captures status AND body on 4xx/5xx. Replaces the
+# `curl -sf ... || true` pattern that would silently return an empty
+# string when the server rejected a request, leaving later shell logic
+# guessing at the failure (e.g. step 7's old "unexpected shape" error
+# that actually meant "422 anchor not found").
+#
+# curl_or_die behaves semantically like `curl -sf`: pass the same args
+# (minus `-sf`), it echos the body on success and `exit 1`s on non-2xx
+# after printing the body to stderr. Drop-in replacement at every site
+# where the old code hard-failed on HTTP errors anyway.
+#
+# curl_capture is the sibling for sites that WANT to inspect the status
+# themselves (step 7's skip-on-feature-missing branch, for instance). It
+# writes the body to the file whose path you pass as $1 and echoes the
+# numeric status.
+# ----------------------------------------------------------------------------
+curl_or_die() {
+  local tmp
+  tmp=$(mktemp)
+  local status
+  status=$(curl -s -o "$tmp" -w '%{http_code}' "$@") || {
+    echo "ERROR: curl transport failure on last request (no HTTP response)" >&2
+    rm -f "$tmp"
+    exit 1
+  }
+  if [ "$status" -lt 200 ] || [ "$status" -ge 300 ]; then
+    echo >&2
+    echo "ERROR: HTTP $status on last request" >&2
+    head -c 800 "$tmp" >&2
+    echo >&2
+    rm -f "$tmp"
+    exit 1
+  fi
+  cat "$tmp"
+  rm -f "$tmp"
+}
+
+curl_capture() {
+  local out_file="$1"
+  shift
+  curl -s -o "$out_file" -w '%{http_code}' "$@"
+}
 : "${SMOKE_KEY_ID:?SMOKE_KEY_ID must be set}"
 
 API="${SMOKE_URL%/}"
@@ -32,7 +76,7 @@ step() { printf '\n=== %s ===\n' "$1"; }
 
 # --- 1. service health --------------------------------------------------------
 step "1. /health"
-HEALTH=$(curl -sf --max-time 10 "$API/health")
+HEALTH=$(curl_or_die --max-time 10 "$API/health")
 # Accept any of: {"status":"healthy"|"ok"} or {"ok":true}. db:false is still red.
 echo "$HEALTH" | jq -e '
   (.status == "healthy" or .status == "ok" or .ok == true)
@@ -75,7 +119,7 @@ SIGN_BODY=$(jq -cn \
   --arg pb  "$PAYLOAD_B64" \
   '{key_id:$kid, payload_b64:$pb, actor:"ci-smoke", policy:"smoke-v1"}')
 
-SIGN_RESP=$(curl -sf --max-time 15 -X POST "$API/v1/sign" \
+SIGN_RESP=$(curl_or_die --max-time 15 -X POST "$API/v1/sign" \
   -H "X-Raetia-Key: $SMOKE_WRITE_KEY" \
   -H "Content-Type: application/json" \
   -d "$SIGN_BODY")
@@ -96,7 +140,7 @@ VERIFY_BODY=$(jq -cn \
   --arg sig "$SIG_B64" \
   '{key_id:$kid, payload_b64:$pb, signature_b64:$sig}')
 
-VERIFY_RESP=$(curl -sf --max-time 10 -X POST "$API/v1/verify-signature" \
+VERIFY_RESP=$(curl_or_die --max-time 10 -X POST "$API/v1/verify-signature" \
   -H "Content-Type: application/json" \
   -d "$VERIFY_BODY")
 
@@ -125,7 +169,7 @@ echo "ok"
 
 # --- 6. walk the chain (should be INTACT) ------------------------------------
 step "6. GET /v1/verify?tenant_id=… — expect INTACT"
-CHAIN=$(curl -sf --max-time 15 \
+CHAIN=$(curl_or_die --max-time 15 \
   -H "X-Raetia-Key: $SMOKE_WRITE_KEY" \
   "$API/v1/verify?tenant_id=$SMOKE_TENANT_ID")
 
@@ -141,29 +185,52 @@ echo "chain intact up to seq=$LAST_SEQ"
 step "7. sandbox: provision → sign → reset → events=0"
 # Use the sentinel LEI so the anchor exists and provision can mirror it.
 # GLEIF Foundation's own LEI — the one the sentinel is already bound to.
+# MUST equal smoke-bootstrap.sh's LEI default; changing one without the
+# other breaks this step silently with an unhelpful "unexpected shape"
+# message. See the upfront assertion below.
 SANDBOX_LEI="254900OPPU84GM83MG36"
 SANDBOX_USER="ci-smoke-$(date -u +%s)"
 
-PROV=$(curl -sf --max-time 15 -X POST "$API/v1/demo/sandbox/provision" \
+# Self-documenting assertion: the sandbox provisioning endpoint requires
+# a non-sandbox anchor tenant bound to SANDBOX_LEI. Without one, the API
+# returns 422 and curl -sf swallows the body, leaving later code to guess
+# at the failure. Look upfront and fail with an actionable message so the
+# operator knows exactly what to run.
+ANCHOR_HIT=$(curl_or_die --max-time 10 \
+  -H "X-Raetia-Key: $SMOKE_WRITE_KEY" \
+  "$API/v1/tenants" \
+  | jq --arg lei "$SANDBOX_LEI" '[.[] | select(.lei == $lei)] | length')
+if ! [ "${ANCHOR_HIT:-0}" -ge 1 ] 2>/dev/null; then
+  echo "ERROR: step 7 needs an anchor tenant bound to LEI $SANDBOX_LEI."
+  echo "       Re-run scripts/smoke-bootstrap.sh with SMOKE_SENTINEL_LEI=$SANDBOX_LEI,"
+  echo "       or change SANDBOX_LEI in this script to an existing anchor's LEI."
+  exit 1
+fi
+
+# Sandbox provision has two legitimate non-success states:
+#   - 404 "no route" when the service was compiled without the `demo`
+#     feature (pilot or core-only builds). Skip this step cleanly.
+#   - anything else: hard fail with the status + body, matching the
+#     task #10 observability pattern.
+# curl_capture does the status + body split so we can branch on 404
+# without the body-less "unexpected shape" ambiguity.
+PROV_BODY_FILE=$(mktemp)
+PROV_STATUS=$(curl_capture "$PROV_BODY_FILE" --max-time 15 -X POST "$API/v1/demo/sandbox/provision" \
   -H "X-Raetia-Key: $SMOKE_WRITE_KEY" \
   -H "X-Demo-User:  $SANDBOX_USER" \
   -H "Content-Type: application/json" \
   -d "$(jq -cn --arg lei "$SANDBOX_LEI" \
-    '{scenarios: [{id:"ci", lei:$lei}]}')" || true)
+    '{scenarios: [{id:"ci", lei:$lei}]}')")
+PROV=$(cat "$PROV_BODY_FILE")
+rm -f "$PROV_BODY_FILE"
 
-if ! echo "$PROV" | jq -e '.sandboxes | length == 1' >/dev/null 2>&1; then
-  # Non-fatal if the deployed service doesn't have the demo feature compiled in
-  # (pilot / core-only builds). Skip step 7 cleanly in that case.
-  if echo "$PROV" | jq -e '.error' >/dev/null 2>&1; then
-    MSG=$(echo "$PROV" | jq -r '.error')
-    if [[ "$MSG" == *"not found"* || "$MSG" == *"No route"* ]]; then
-      echo "skipped — service compiled without the \`demo\` feature"
-    else
-      echo "ERROR: sandbox provision failed: $MSG"; echo "$PROV"; exit 1
-    fi
-  else
-    echo "ERROR: sandbox provision returned unexpected shape"; echo "$PROV"; exit 1
-  fi
+if [ "$PROV_STATUS" = "404" ]; then
+  echo "skipped — service compiled without the \`demo\` feature (HTTP 404)"
+elif [ "$PROV_STATUS" != "200" ] || ! echo "$PROV" | jq -e '.sandboxes | length == 1' >/dev/null 2>&1; then
+  echo "ERROR: sandbox provision returned HTTP $PROV_STATUS"
+  echo "$PROV" | head -c 800
+  echo
+  exit 1
 else
   SBX_TENANT=$(echo "$PROV" | jq -r '.sandboxes[0].tenant_id')
   SBX_KEY=$(echo "$PROV" | jq -r '.sandboxes[0].key_id')
@@ -175,13 +242,13 @@ else
   SBX_SIGN_BODY=$(jq -cn \
     --arg k "$SBX_KEY" --arg p "$SBX_PAYLOAD" \
     '{key_id:$k, payload_b64:$p, actor:"ci-sandbox-smoke", policy:"smoke-v1"}')
-  curl -sf --max-time 15 -X POST "$API/v1/sign" \
+  curl_or_die --max-time 15 -X POST "$API/v1/sign" \
     -H "X-Raetia-Key: $SMOKE_WRITE_KEY" \
     -H "Content-Type: application/json" \
     -d "$SBX_SIGN_BODY" >/dev/null \
     || { echo "ERROR: sign in sandbox failed"; exit 1; }
 
-  BEFORE=$(curl -sf --max-time 10 \
+  BEFORE=$(curl_or_die --max-time 10 \
     -H "X-Raetia-Key: $SMOKE_WRITE_KEY" \
     "$API/v1/events?tenant_id=$SBX_TENANT&limit=500" \
     | jq 'length')
@@ -189,13 +256,13 @@ else
   echo "  events after sign: $BEFORE"
 
   # Reset wipes just OUR events (not public anchors, not other sandboxes).
-  RESET=$(curl -sf --max-time 10 -X POST "$API/v1/demo/sandbox/reset" \
+  RESET=$(curl_or_die --max-time 10 -X POST "$API/v1/demo/sandbox/reset" \
     -H "X-Raetia-Key: $SMOKE_WRITE_KEY" \
     -H "X-Demo-User:  $SANDBOX_USER")
   CLEARED=$(echo "$RESET" | jq -r '.cleared_events')
   echo "  reset cleared $CLEARED events"
 
-  AFTER=$(curl -sf --max-time 10 \
+  AFTER=$(curl_or_die --max-time 10 \
     -H "X-Raetia-Key: $SMOKE_WRITE_KEY" \
     "$API/v1/events?tenant_id=$SBX_TENANT&limit=500" \
     | jq 'length')
@@ -247,7 +314,7 @@ fi
 # the check is still meaningful on a PR deploy without that secret wired.
 step "9. GET /.well-known/raetia-ca-root.pem"
 CA_HEADERS=$(mktemp)
-CA_BODY=$(curl -sf --max-time 10 -D "$CA_HEADERS" "$API/.well-known/raetia-ca-root.pem")
+CA_BODY=$(curl_or_die --max-time 10 -D "$CA_HEADERS" "$API/.well-known/raetia-ca-root.pem")
 
 if ! echo "$CA_BODY" | head -n1 | grep -q '^-----BEGIN CERTIFICATE-----$'; then
   echo "ERROR: CA endpoint did not return PEM"
@@ -302,7 +369,7 @@ echo "ok"
 # and verification, which the end-user demo would show as a red chain.
 step "10. tenant cert chain verification"
 
-KEY_ROW=$(curl -sf --max-time 10 "$API/v1/keys/$SMOKE_KEY_ID")
+KEY_ROW=$(curl_or_die --max-time 10 "$API/v1/keys/$SMOKE_KEY_ID")
 
 # (a) cert_pem + cert_info present.
 CERT_PEM=$(echo "$KEY_ROW" | jq -r '.cert_pem // empty')
@@ -322,7 +389,7 @@ echo "  leaf fp      = ${LEAF_FP:0:23}…"
 # verify endpoint must equal the fingerprint served by step 9's
 # /.well-known — otherwise one side has stale bytes.
 VERIFY_BODY=$(jq -cn --arg pem "$CERT_PEM" '{cert_pem: $pem}')
-VERIFY_RESP=$(curl -sf --max-time 10 -X POST "$API/v1/verify-cert-chain" \
+VERIFY_RESP=$(curl_or_die --max-time 10 -X POST "$API/v1/verify-cert-chain" \
   -H "Content-Type: application/json" \
   -d "$VERIFY_BODY")
 echo "$VERIFY_RESP" | jq -e '.valid == true' >/dev/null \
