@@ -102,17 +102,25 @@ pub struct TrustAnchors {
     anchors: Vec<Anchor>,
 }
 
+// The Anchor struct and multi-anchor TrustAnchors API below were landed
+// in Phase B·E1a Stage 1 as the scaffolding for multiple trust roots
+// (Phase B·E3 adds `gleif-vlei-root`; Phase C adds QTSP intermediates).
+// Stage 4 shipped the single-anchor `verify_leaf_against_ca` helper
+// against `RaetiaCa` directly, which is what every live route and the
+// CLI call today — so this whole block is dead code until E3 wires a
+// second anchor in. Suppressing per-item would scatter #[allow] all over;
+// one `#[allow(dead_code)]` at the struct and the impl keeps it legible.
+#[allow(dead_code)]
 #[derive(Clone)]
 struct Anchor {
     id: String,
     /// Kept for round-tripping — the on-disk form the operator loaded.
-    /// Verification itself uses `cert_der`. Read by task #7 (demo UI
-    /// cert viewer) which surfaces the anchor PEM alongside the leaf.
-    #[allow(dead_code)]
+    /// Verification itself uses `cert_der`.
     cert_pem: String,
     cert_der: Vec<u8>,
 }
 
+#[allow(dead_code)]
 impl TrustAnchors {
     pub fn empty() -> Self {
         Self {
@@ -120,10 +128,9 @@ impl TrustAnchors {
         }
     }
 
-    /// Phase B·E1a Stage 1 constructor — first caller lands in task #7
-    /// (demo UI chain-verify step), which needs a one-anchor set to
-    /// validate presented tenant certs against the Raetia Root.
-    #[allow(dead_code)]
+    /// Phase B·E1a Stage 1 constructor — unused until Phase B·E3 adds a
+    /// second anchor; `verify_leaf_against_ca` serves the single-anchor
+    /// path today.
     pub fn with_raetia_root(ca: &RaetiaCa) -> Result<Self> {
         let mut t = Self::empty();
         t.add_pem("raetia-root", ca.root_cert_pem())?;
