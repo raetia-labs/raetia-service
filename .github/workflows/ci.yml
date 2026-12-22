@@ -4,6 +4,17 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+    # Operator-triggered CI chain from the UI (Actions → ci → Run workflow)
+    # or `gh workflow run ci.yml`. Treated as a push-to-main for gating
+    # purposes — image build + deploy + full smoke chain all fire. Use
+    # sparingly: for a post-rotation or post-unseal re-verification,
+    # `gh run rerun` on the latest existing run is cheaper and faster.
+    inputs:
+      note:
+        description: "Optional note (purely cosmetic, shows in the run title)"
+        required: false
+        default: ""
 
 jobs:
   check:
@@ -275,7 +286,7 @@ jobs:
 
   image:
     needs: [check, audit]
-    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -388,7 +399,7 @@ jobs:
 
   deploy:
     needs: [scan, sign]
-    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-24.04
     steps:
       - name: ssh into VPS, pull service image, restart service
@@ -433,7 +444,7 @@ jobs:
 
   smoke:
     needs: deploy
-    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -461,7 +472,7 @@ jobs:
     # verified on its own deploy). We also don't touch :latest tag on
     # GHCR — only the local container's image reference is swapped.
     needs: smoke
-    if: failure() && github.ref == 'refs/heads/main' && github.event_name == 'push'
+    if: failure() && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -508,7 +519,7 @@ jobs:
     # events per deploy polluting the chain, and the HTTP smoke already
     # covers sign+verify.
     needs: smoke
-    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -615,7 +626,7 @@ jobs:
     # The script itself ships in scripts/db-tamper-smoke.sh and lives on
     # the repo; we scp it to /tmp on the VPS each run to pick up changes.
     needs: smoke
-    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -658,7 +669,7 @@ jobs:
     # /demo-api reverse-proxy misconfig (X-Raetia-Key / X-Demo-User
     # header injection), Let's Encrypt renewal failure, and dead HTML.
     needs: smoke
-    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
