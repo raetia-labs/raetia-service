@@ -999,6 +999,155 @@ and the pin check turns on retroactively.
 
 ---
 
+### Incident + fix · OpenBao sealed → service crash-loop (task #12)
+
+**Symptom:** on 2026-12-22, ~10 minutes after PR #19 merge-to-main
+deploy, the live `/health` started returning 502 and the `smoke` job
+went red at step 1. Service container showed `Restarting (1) 51
+seconds ago` — crash-looping. Logs showed:
+
+```
+Error: could not mount OpenBao transit engine
+Caused by: ... APIError { code: 503, errors: ["Vault is sealed"] }
+```
+
+**Root cause:** OpenBao had come up sealed (likely a docker daemon
+side effect of the deploy, or a minor VPS maintenance window —
+exact trigger inconclusive but the symptom is routine for production
+OpenBao). The service's `ensure_transit_mounted()` returned fatal on
+503-sealed, main() propagated the error, Rust panicked, docker
+restart-policy fired a fresh container every ~60s, same result.
+
+Caddy returned 502 because the service wasn't listening at all.
+Rollback workflow fired on smoke failure and restored the previous
+image, but the previous image hit the same sealed-vault wall. Rollback
+reported success while the service remained down — see task #13.
+
+**Fix (Phase B·O Level 1, task #12):**
+
+Two changes, both cheap:
+
+1. `crates/service/src/openbao.rs` — `ensure_transit_mounted` now
+   retries on "Vault is sealed" with exponential backoff
+   (5s → 10s → 20s → 40s → 60s cap), up to a 15-minute total budget.
+   Other errors still fatal. New helper `is_sealed_error` matches the
+   phrase case-insensitively since vaultrs wraps the message. The
+   15-min cap is intentional: longer than that, the service exits so
+   the openbao-renew-check workflow and GitHub's failed-run email
+   provide the external alerting path. Inside that window the service
+   self-recovers the moment an operator unseals; no further operator
+   action required.
+
+2. `raetia-deploy/compose/docker-compose.yml` — the openbao image is
+   now `${OPENBAO_IMAGE:-openbao/openbao:latest}`, read from `.env`.
+   Operator sets it to a pinned digest with:
+
+   ```
+   docker inspect raetia-openbao-1 --format '{{.Image}}'
+   # paste the sha256:... into .env as OPENBAO_IMAGE=openbao/openbao@sha256:…
+   ```
+
+   A pin means `docker compose up -d` can no longer surprise-recreate
+   the openbao container by pulling a newer `:latest`. Intentional
+   bumps are a two-command sequence documented in DEPLOY.md.
+
+Together, these cover the 95% common case: routine OpenBao restart
+turns into "15 minutes of standby, self-heals on unseal, loud WARN
+logs the whole time" instead of "silent 502 until an operator
+notices."
+
+**Deeper fix deferred:** auto-unseal via a Swiss-hosted KMS (Exoscale
+or similar) is the production answer and fits the Phase C HSM
+migration naturally — both are "credentials move off the operator's
+laptop." Parked for Phase B·E2 / Phase C; not needed to ship the
+intended product.
+
+**Lesson:** "crash fast so an operator notices" made sense when we
+had no self-healing infrastructure. Now that we have a renewal loop
+(fix(openbao)), a scheduled renew-check workflow (task #11), and a
+pr-smoke stack (Stage 4 session), the service can afford to be
+patient at startup — especially for an error class where the fix is
+known, documented, and routinely exercised by the operator.
+
+**Side effect:** DEPLOY.md's "Unseal OpenBao after a reboot" section
+updated to reflect the new behaviour (no crash-loop, operator still
+runs the same unseal command), and a new "Pin the OpenBao image
+digest" section documents the compose change.
+
+**Git:** `fix(openbao): retry transit mount on sealed vault + pin openbao image by digest`.
+
+**Also filed:**
+- **#13** — rollback workflow should health-check after restoring an
+  image; today it reported success while the service was still 502.
+
+---
+
+### Session · Phase B·O cleanups (#9, #10, #11)
+
+**What:** three small but honest cleanups, run as one pass so the
+observability debt doesn't bleed into the pitch window.
+
+**#9 — smoke-bootstrap.sh default LEI alignment**
+
+`scripts/smoke-bootstrap.sh` defaulted `SMOKE_SENTINEL_LEI` to Novartis
+AG (`5493007HIVTX6SY6XD66`) while `smoke.sh` step 7 used the GLEIF
+Foundation LEI (`254900OPPU84GM83MG36`) as `SANDBOX_LEI`. The live
+sentinel was bootstrapped with the env override, so it worked, but a
+future re-bootstrap would silently break step 7. Fix: flipped the
+`smoke-bootstrap.sh` default to the GLEIF Foundation LEI, and added
+an upfront assertion in `smoke.sh` step 7 that queries `/v1/tenants`
+and fails loudly with actionable guidance if no anchor exists for
+`SANDBOX_LEI`. A future re-bootstrap mismatch now prints "Re-run
+smoke-bootstrap.sh with SMOKE_SENTINEL_LEI=…" instead of leaving
+later code to guess.
+
+**#10 — smoke.sh observability**
+
+The `curl -sf ... || true` pattern silently converted 4xx/5xx
+responses into an empty body, leaving later shell logic staring at
+nothing. The classic bite: step 7's old "unexpected shape" error
+that actually meant "422 anchor not found." Fix: introduced
+`curl_or_die` (`curl -sf` semantics plus "print HTTP status + first
+800 bytes of body to stderr before exit") and `curl_capture` (writes
+body to a file, echoes the numeric status) at the top of the script.
+Replaced every `curl -sf` in strict-success paths with
+`curl_or_die`. Step 7's sandbox-provision block rewritten to use
+`curl_capture` so the legitimate "skip on demo feature missing"
+branch keys off HTTP 404 instead of parsing an error body that may
+not exist. Steps 5 (tampered verify) and 8 (OpenCorporates) keep
+their plain `curl -s` on purpose — both expect non-2xx responses as
+part of normal flow.
+
+**#11 — openbao token renewal alerting**
+
+New `.github/workflows/openbao-renew-check.yml` runs every 6 hours
+on cron (plus `workflow_dispatch` for manual check). It SSHes to the
+VPS with the same `DEPLOY_SSH_*` secrets as deploy.yml, greps the
+`raetia-service-1` container's last 24 hours of logs for the string
+"openbao token renewal FAILED" (the exact line the renewal loop
+emits on failure), and fails the workflow if any instance appears.
+GitHub emails the repo owner on failed scheduled workflows — that's
+the alert. The 24h window covers four renewal cycles plus headroom,
+so a single missed cadence surfaces across multiple check runs and
+gives ~48h of operator lead time before the token's 72h period
+expires.
+
+No new VPS infrastructure, no third-party service, no marginal cost.
+On success the step also counts "openbao token renewed" successes in
+the same window so a `workflow_dispatch` run is readable.
+
+**Lesson:** all three cleanups came from one incident — the Stage 3B
+route-syntax bug hiding behind a silent cli-smoke skip. #9 is the
+"LEI mismatch would have been caught upfront" fix, #10 is the "the
+HTTP status would have told us immediately" fix, #11 is the "the
+token death would have paged us before smoke caught it" fix. One
+incident, three nudges toward honest observability; all three are
+cheap enough to just do.
+
+**Git:** `ci(ops): Phase B·O cleanups — smoke-bootstrap LEI, smoke.sh status+body, openbao renewal alerting`.
+
+---
+
 ### Session · PKI task #8 — smoke cert coverage + `docs/eidas/pki.md`
 
 **What:** closes Phase B · E1a. Two deliverables:
@@ -1409,8 +1558,9 @@ plan, which it should have been from the start.
 | --- | --- | --- |
 | — | ~~#8 Smoke extension for certs + `docs/eidas/pki.md` writeup~~ | **Shipped — Phase B·E1a complete** |
 | Stage 5 | `LEIXG-<lei>` RDN on sandbox leaves (thread `TenantCsrIdentity.lei` through sandbox provisioning) | Optional follow-up |
-| #9 | Phase B·O — align smoke-bootstrap.sh default LEI with smoke.sh step 7 | Small cleanup |
-| #10 | Phase B·O — smoke.sh observability: capture HTTP status + body on curl -sf failures | Small cleanup |
+| — | ~~#9 Phase B·O — align smoke-bootstrap.sh default LEI with smoke.sh step 7~~ | **Shipped** |
+| — | ~~#10 Phase B·O — smoke.sh observability: capture HTTP status + body on curl -sf failures~~ | **Shipped** |
+| — | ~~#11 Phase B·O — Alerting on "openbao token renewal FAILED" log line~~ | **Shipped** (cron + grep + GitHub failure email) |
 | #2 | Track N · N1 — NGSI-LD envelope on `POST /v1/sign` | After Phase B·E1a |
 | #3 | Track N · N2 — Smart Data Models alignment + published `@context` | After N1 |
 | #4 | Track N · N3 — Coraine sidecar + publish/subscribe adapter | After N2 |

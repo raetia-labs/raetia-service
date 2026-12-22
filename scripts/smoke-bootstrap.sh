@@ -21,7 +21,13 @@ set -euo pipefail
 : "${RAETIA_WRITE_KEY:?RAETIA_WRITE_KEY must be set}"
 
 API="${RAETIA_URL%/}"
-LEI="${SMOKE_SENTINEL_LEI:-5493007HIVTX6SY6XD66}"       # Novartis AG by default
+# MUST equal smoke.sh step 7's SANDBOX_LEI — sandbox provisioning requires
+# a non-sandbox anchor tenant bound to the same LEI, so the sentinel has
+# to carry it. Changing one side without the other breaks step 7 silently.
+# GLEIF Americas (the GLEIF Foundation's own LEI) is a convenient choice
+# because the smoke script already resolves it for step 2 (GLEIF
+# reachability), so we aren't inflating the LEI surface we depend on.
+LEI="${SMOKE_SENTINEL_LEI:-254900OPPU84GM83MG36}"
 DISPLAY="${SMOKE_SENTINEL_DISPLAY:-ci-smoke-sentinel}"
 
 echo "creating sentinel tenant (display=$DISPLAY, lei=$LEI)…"

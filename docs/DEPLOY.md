@@ -426,8 +426,12 @@ docker compose -f compose/docker-compose.yml --env-file .env up -d --force-recre
 
 ### Unseal OpenBao after a reboot
 
-OpenBao comes up sealed on every restart. The service container
-crash-loops until it's unsealed.
+OpenBao comes up sealed on every restart. As of Phase B·O #12 the
+service does **not** crash-loop — it retries the transit mount every
+5 → 60 seconds for up to 15 minutes, logging at WARN each attempt, and
+self-recovers the moment you unseal. If 15 minutes elapses without an
+unseal, the service exits so the openbao-renew-check workflow and
+GitHub's failed-run email surface the incident.
 
 ```bash
 ssh raetia@200.234.77.205
@@ -435,7 +439,43 @@ docker exec -it raetia-openbao-1 sh /openbao/scripts/openbao-unseal.sh
 # paste 3 of the 5 unseal keys from the password manager
 ```
 
-Service will reconnect on its next retry (seconds).
+Service picks up on its next retry (seconds). To watch the recovery:
+
+```bash
+docker logs raetia-service-1 --tail=20 -f
+# expect: "openbao transit engine ready", then "Raetia listening addr=0.0.0.0:8080"
+```
+
+### Pin the OpenBao image digest (one-time)
+
+Every openbao-container recreate = sealed state = operator presence
+required. `docker compose up -d` without an explicit `--force-recreate`
+usually won't touch openbao, but a tag change (`:latest` → new digest)
+could. The compose file reads `OPENBAO_IMAGE` from `.env`; pin it by
+digest so the engine is stable until you review a bump by hand.
+
+```bash
+# on the VPS — read the digest the running container is actually using
+docker inspect raetia-openbao-1 --format '{{.Image}}'
+# e.g. sha256:f3c60997380e3b52e4b20816d3ef1088ad00fde6efbb7fe0ccf4df8baff4fa7e
+
+# edit .env
+sudo nano /opt/raetia-deploy/.env
+# set: OPENBAO_IMAGE=openbao/openbao@sha256:f3c60997...
+
+# no restart needed — the pin takes effect on the next recreate, which
+# is exactly what we want (never surprise-recreating).
+```
+
+To intentionally bump: edit `.env` with a new digest, then:
+
+```bash
+cd /opt/raetia-deploy
+docker compose -f compose/docker-compose.yml --env-file .env pull openbao
+docker compose -f compose/docker-compose.yml --env-file .env up -d --force-recreate openbao
+# OpenBao comes up sealed — follow the "Unseal OpenBao after a reboot"
+# section above to bring it back online.
+```
 
 ### Rotate the service's OpenBao token
 
