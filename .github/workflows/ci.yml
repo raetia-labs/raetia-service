@@ -109,8 +109,12 @@ jobs:
         run: |
           mkdir -p /tmp/raetia-pki
           openssl genpkey -algorithm ed25519 -out /tmp/raetia-pki/raetia-ca-root.key.pem
+          # 10 years so it outlives the 2-year tenant-signer leaves — the
+          # PKI engine refuses to sign a leaf whose notAfter extends past
+          # the CA's own expiry. Mirrors the production VPS Root CA's
+          # validity so pr-smoke's issuance path matches production.
           openssl req -x509 -new -key /tmp/raetia-pki/raetia-ca-root.key.pem \
-            -out /tmp/raetia-pki/raetia-ca-root.pem -days 30 \
+            -out /tmp/raetia-pki/raetia-ca-root.pem -days 3650 \
             -subj "/C=CH/O=Raetia Labs AG/CN=Raetia CI Root CA" \
             -addext "basicConstraints=critical,CA:TRUE,pathlen:1" \
             -addext "keyUsage=critical,keyCertSign,cRLSign" \
