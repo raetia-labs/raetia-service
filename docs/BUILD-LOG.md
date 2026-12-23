@@ -1928,4 +1928,57 @@ endpoint; the new input shape is additive.
 
 ---
 
+### Session · Track N·N2b — Demo UI SDM builders + global NGSI-LD toggle
+
+**What:** the demo site now exercises the Track-N signing path for
+real. A chip-style toggle in the top bar — "NGSI-LD · FIWARE" — flips
+every scenario between the legacy `payload_b64` call and the Track-N
+`format=ngsi-ld` call. The toggle is persisted in `localStorage`, so a
+reload keeps the mode.
+
+- Each scenario gained an `ngsiLd: { type, contexts, build(d) }`
+  block. `build()` projects the scenario's working document into a
+  valid NGSI-LD/SDM entity on demand — payer/payee/manufacturer/etc.
+  become Relationships to `dataModel.Organization` entities with the
+  URN convention `urn:ngsi-ld:Organization:<LEI>`, and the document's
+  value fields land as `{type:"Property", value: ...}`. See
+  `demo-site/index.html` for the four builders (Invoice, Shipment,
+  BatchRelease, ReinsuranceSettlement).
+- Two tiny helpers next to `api()` (`buildSignBody`, `buildVerifyBody`)
+  pick the request shape by the toggle. `lastSigned[sc.tab]` now
+  carries `{mode, signature_b64, signed_entity}` so verify reproduces
+  whichever payload shape the sign used — tamper-detection still fires
+  on the NGSI-LD path because the entity is re-derived from the
+  (possibly tampered) working doc at verify time.
+- Sign feedback: in NGSI-LD mode the signature panel also renders the
+  returned `signed_entity` JSON (collapsed to ~260px, monospace). The
+  API-call inspector shows entity type + id + "signed_entity returned
+  (N contexts)" instead of a `payload_b64` shortHex.
+- Per-scenario banner above each document card summarises the active
+  mode: "FIWARE NGSI-LD mode · signs as an `Invoice` entity · context
+  `https://api.raetia.swiss/ngsi-ld/context/invoice/v1`". Hidden when
+  the toggle is off; shown inline when it's on.
+- Counterparty-flow verify (the "📬 See what X receives" modal) now
+  routes through `buildVerifyBody()` too, so the full counterparty
+  animation works in both modes without a separate code path.
+- `scripts/demo-smoke.sh` step 5: static HTML assertion that the
+  deployed demo-site carries the toggle, all four SDM builders (via
+  their `urn:ngsi-ld:<Type>:` URN prefixes), and at least one
+  `urn:ngsi-ld:Organization:` URN. Catches a regression where the
+  deployed box hasn't caught up with the source.
+
+**Compatibility:** untouched for users who don't flip the toggle.
+`payload_b64` is still the default; nothing in the tamper-evidence or
+chain-event surface changed.
+
+**Known rough edge:** `shipment/v1` context types `hopFrom` / `hopTo`
+as `@id` (Relationship), but the demo data carries them as string
+labels ("Clariant Muttenz", "DB Cargo Rail") rather than Organization
+URNs. JSON-LD processors won't choke on that today — the whole entity
+still verifies — but for SDM submission (task #16) we'll either
+promote hops to `Organization`/`Facility` URNs or relax the typing in
+the extension context.
+
+---
+
 End of log.
