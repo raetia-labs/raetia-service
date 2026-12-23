@@ -45,7 +45,11 @@ pub fn router(state: AppState) -> Router {
             "/.well-known/raetia-ca-root.pem",
             get(well_known::raetia_ca_root),
         )
-        .route("/ngsi-ld/context/v1", get(ngsi_ld_context::context));
+        .route("/ngsi-ld/context/v1", get(ngsi_ld_context::context))
+        .route(
+            "/ngsi-ld/context/:model/v1",
+            get(ngsi_ld_context::scenario_context),
+        );
 
     #[cfg(feature = "demo")]
     {

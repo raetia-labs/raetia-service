@@ -463,4 +463,84 @@ jq -e '."@context".raetiaSignature' /tmp/ngsi-ctx >/dev/null \
 rm -f /tmp/ngsi-ctx
 echo "ok"
 
+# --- 13. NGSI-LD scenario contexts + verify-signature payload_json (N·N2a) ---
+# Four extension @context docs (one per demo scenario) + a round-trip
+# sign+verify using payload_json on both ends to prove the JCS path works
+# end-to-end. An unknown model must 404 so a typo at a caller fails hard.
+step "13. NGSI-LD scenario contexts + verify-signature payload_json round-trip"
+for model in invoice shipment batch-release reinsurance-settlement; do
+  CT=$(curl -s -o /tmp/ngsi-sctx -w '%{content_type}' --max-time 10 "$API/ngsi-ld/context/$model/v1")
+  case "$CT" in
+    application/ld+json*) : ;;
+    *) echo "ERROR: /ngsi-ld/context/$model/v1 served as '$CT'"; head -c 400 /tmp/ngsi-sctx; exit 1 ;;
+  esac
+  jq -e '."@context".raetia | startswith("https://raetia.swiss/ns/")' /tmp/ngsi-sctx >/dev/null \
+    || { echo "ERROR: $model context missing raetia namespace prefix"; head -c 400 /tmp/ngsi-sctx; exit 1; }
+  # SDM discipline: schema.org namespace must be declared on every
+  # extension context so downstream JSON-LD consumers resolve the
+  # borrowed schema.org terms.
+  jq -e '."@context".schema == "https://schema.org/"' /tmp/ngsi-sctx >/dev/null \
+    || { echo "ERROR: $model context missing schema.org namespace"; head -c 400 /tmp/ngsi-sctx; exit 1; }
+done
+# Invoice + Shipment must map their entity type to the schema.org term
+# rather than mint a raetia:* one. Guards against drift away from the
+# SDM-first discipline documented in docs/ngsi-ld.md §7.
+curl -s --max-time 10 "$API/ngsi-ld/context/invoice/v1" > /tmp/ngsi-inv
+jq -e '."@context".Invoice == "schema:Invoice"' /tmp/ngsi-inv >/dev/null \
+  || { echo "ERROR: invoice context no longer maps Invoice → schema:Invoice"; cat /tmp/ngsi-inv; exit 1; }
+curl -s --max-time 10 "$API/ngsi-ld/context/shipment/v1" > /tmp/ngsi-shp
+jq -e '."@context".Shipment == "schema:ParcelDelivery"' /tmp/ngsi-shp >/dev/null \
+  || { echo "ERROR: shipment context no longer maps Shipment → schema:ParcelDelivery"; cat /tmp/ngsi-shp; exit 1; }
+rm -f /tmp/ngsi-inv /tmp/ngsi-shp
+# Unknown model → 404
+UNK_STATUS=$(curl -s -o /tmp/ngsi-sctx -w '%{http_code}' --max-time 10 "$API/ngsi-ld/context/nope/v1")
+[ "$UNK_STATUS" = "404" ] \
+  || { echo "ERROR: unknown scenario context returned $UNK_STATUS, want 404"; head -c 400 /tmp/ngsi-sctx; exit 1; }
+
+# Round-trip: sign JSON with format=ngsi-ld, verify with payload_json
+RT_BODY=$(jq -cn --arg kid "$SMOKE_KEY_ID" \
+  '{key_id:$kid,
+    format:"ngsi-ld",
+    payload_json:{id:"urn:ngsi-ld:Invoice:ROUNDTRIP-1", type:"Invoice", amount:{"type":"Property","value":777}},
+    contexts:["https://api.raetia.swiss/ngsi-ld/context/invoice/v1"],
+    actor:"ci-smoke", policy:"smoke-v1"}')
+RT_SIGN=$(curl_or_die --max-time 15 -X POST "$API/v1/sign" \
+  -H "Content-Type: application/json" \
+  -H "X-Raetia-Key: $SMOKE_WRITE_KEY" \
+  -d "$RT_BODY")
+RT_SIG=$(echo "$RT_SIGN" | jq -r '.signature_b64 // empty')
+[ -n "$RT_SIG" ] || { echo "ERROR: /v1/sign ngsi-ld round-trip returned no signature"; echo "$RT_SIGN"; exit 1; }
+
+# Positive verify via payload_json
+VP_BODY=$(jq -cn --arg kid "$SMOKE_KEY_ID" --arg sig "$RT_SIG" \
+  '{key_id:$kid,
+    payload_json:{id:"urn:ngsi-ld:Invoice:ROUNDTRIP-1", type:"Invoice", amount:{"type":"Property","value":777}},
+    signature_b64:$sig}')
+VP_RESP=$(curl_or_die --max-time 10 -X POST "$API/v1/verify-signature" \
+  -H "Content-Type: application/json" \
+  -d "$VP_BODY")
+echo "$VP_RESP" | jq -e '.valid == true' >/dev/null \
+  || { echo "ERROR: payload_json round-trip verify returned INVALID"; echo "$VP_RESP"; exit 1; }
+
+# Negative verify via tampered payload_json
+VT_BODY=$(jq -cn --arg kid "$SMOKE_KEY_ID" --arg sig "$RT_SIG" \
+  '{key_id:$kid,
+    payload_json:{id:"urn:ngsi-ld:Invoice:ROUNDTRIP-1", type:"Invoice", amount:{"type":"Property","value":999}},
+    signature_b64:$sig}')
+VT_RESP=$(curl -s --max-time 10 -X POST "$API/v1/verify-signature" \
+  -H "Content-Type: application/json" \
+  -d "$VT_BODY")
+echo "$VT_RESP" | jq -e '.valid == false' >/dev/null \
+  || { echo "ERROR: tampered payload_json reported VALID — JCS canonicalisation broken"; echo "$VT_RESP"; exit 1; }
+
+# 400 case: payload_b64 and payload_json together on verify
+AMB_STATUS=$(curl -s -o /tmp/ngsi-sctx -w '%{http_code}' --max-time 10 -X POST "$API/v1/verify-signature" \
+  -H "Content-Type: application/json" \
+  -d "$(jq -cn --arg kid "$SMOKE_KEY_ID" --arg sig "$RT_SIG" \
+    '{key_id:$kid, payload_b64:"YQ==", payload_json:{a:1}, signature_b64:$sig}')")
+[ "$AMB_STATUS" = "400" ] \
+  || { echo "ERROR: ambiguous payload returned $AMB_STATUS, want 400"; head -c 400 /tmp/ngsi-sctx; exit 1; }
+rm -f /tmp/ngsi-sctx
+echo "ok"
+
 printf '\n✓ smoke passed\n'

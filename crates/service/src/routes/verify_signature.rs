@@ -24,8 +24,15 @@ use crate::AppState;
 #[derive(Debug, Deserialize)]
 pub struct VerifyRequest {
     pub key_id: Uuid,
-    /// The original payload that was signed, base64-encoded.
-    pub payload_b64: String,
+    /// The original payload that was signed, base64-encoded (pre-Track-N
+    /// shape).  Exactly one of `payload_b64` / `payload_json` must be set.
+    #[serde(default)]
+    pub payload_b64: Option<String>,
+    /// The JSON payload that was signed. The server RFC 8785 JCS-canonicalises
+    /// it to the exact bytes `POST /v1/sign` signed when the caller used
+    /// `payload_json` there (Track N·N1).
+    #[serde(default)]
+    pub payload_json: Option<serde_json::Value>,
     /// The signature returned by `POST /v1/sign`, base64-encoded.
     pub signature_b64: String,
 }
@@ -56,6 +63,12 @@ pub enum VerifyError {
     NoPublicKey,
     #[error("payload is not valid base64")]
     BadPayloadB64,
+    #[error("exactly one of payload_b64 or payload_json is required")]
+    PayloadRequired,
+    #[error("payload_b64 and payload_json are mutually exclusive")]
+    PayloadAmbiguous,
+    #[error("JCS canonicalisation of payload_json failed: {0}")]
+    JcsFailed(String),
     #[error("signature is not valid base64")]
     BadSignatureB64,
     #[error("signature is not 64 bytes")]
@@ -76,7 +89,10 @@ impl axum::response::IntoResponse for VerifyError {
             | VerifyError::BadSignatureB64
             | VerifyError::BadSignatureLength
             | VerifyError::BadPublicKeyLength
-            | VerifyError::BadPublicKey => StatusCode::BAD_REQUEST,
+            | VerifyError::BadPublicKey
+            | VerifyError::PayloadRequired
+            | VerifyError::PayloadAmbiguous
+            | VerifyError::JcsFailed(_) => StatusCode::BAD_REQUEST,
             VerifyError::Db(e) => {
                 tracing::error!(error = ?e, "verify db error");
                 StatusCode::INTERNAL_SERVER_ERROR
@@ -133,9 +149,19 @@ pub async fn verify(
     let verifying_key =
         VerifyingKey::from_bytes(&pk_array).map_err(|_| VerifyError::BadPublicKey)?;
 
-    let payload = B64
-        .decode(req.payload_b64.as_bytes())
-        .map_err(|_| VerifyError::BadPayloadB64)?;
+    // Resolve payload bytes: exactly one of payload_b64 / payload_json.
+    // payload_json takes the same JCS path /v1/sign uses, so a counterparty
+    // can verify a Track-N signed entity without reproducing JCS locally.
+    let payload: Vec<u8> = match (req.payload_b64.as_deref(), req.payload_json.as_ref()) {
+        (Some(b64), None) => B64
+            .decode(b64.as_bytes())
+            .map_err(|_| VerifyError::BadPayloadB64)?,
+        (None, Some(json)) => {
+            serde_jcs::to_vec(json).map_err(|e| VerifyError::JcsFailed(e.to_string()))?
+        }
+        (None, None) => return Err(VerifyError::PayloadRequired),
+        (Some(_), Some(_)) => return Err(VerifyError::PayloadAmbiguous),
+    };
 
     let sig_bytes = B64
         .decode(req.signature_b64.as_bytes())
