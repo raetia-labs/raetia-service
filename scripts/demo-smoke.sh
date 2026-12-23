@@ -115,7 +115,7 @@ step "5. demo-site carries NGSI-LD toggle + SDM scenario builders"
 # --compressed is required: Caddy serves /srv/demo-site/index.html with
 # gzip/brotli by default. Without it curl returns the compressed bytes
 # and every grep below false-fails on the live page.
-PAGE=$(curl -sf --compressed --max-time 10 -u "$AUTH" "$ORIGIN/")
+PAGE=$(curl -sf --max-time 10 -H "Accept-Encoding: identity" -u "$AUTH" "$ORIGIN/")
 echo "$PAGE" | grep -q 'id="ngsi-toggle"' \
   || { echo "ERROR: deployed demo-site is missing the NGSI-LD toggle (N·N2b not shipped)"; exit 1; }
 echo "$PAGE" | grep -q 'urn:ngsi-ld:Invoice:' \
