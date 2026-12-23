@@ -35,7 +35,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: SSH to VPS, grep service log for renewal failures
-        uses: appleboy/ssh-action@v1
+        uses: appleboy/ssh-action@v1.0.3
         with:
           host:     ${{ secrets.DEPLOY_SSH_HOST }}
           username: ${{ secrets.DEPLOY_SSH_USER }}

@@ -403,7 +403,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: ssh into VPS, pull service image, restart service
-        uses: appleboy/ssh-action@v1
+        uses: appleboy/ssh-action@v1.0.3
         with:
           host:     ${{ secrets.DEPLOY_SSH_HOST }}
           username: ${{ secrets.DEPLOY_SSH_USER }}
@@ -477,7 +477,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: ssh into VPS, roll back to previous image
-        uses: appleboy/ssh-action@v1
+        uses: appleboy/ssh-action@v1.0.3
         with:
           host:     ${{ secrets.DEPLOY_SSH_HOST }}
           username: ${{ secrets.DEPLOY_SSH_USER }}
@@ -641,7 +641,7 @@ jobs:
           target:   /tmp/
           strip_components: 1
       - name: run db-tamper-smoke on VPS
-        uses: appleboy/ssh-action@v1
+        uses: appleboy/ssh-action@v1.0.3
         env:
           SMOKE_URL:        https://api.raetia.swiss
           SMOKE_WRITE_KEY:  ${{ secrets.SMOKE_WRITE_KEY }}
