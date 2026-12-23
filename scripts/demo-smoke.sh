@@ -106,4 +106,27 @@ if [ "$SBX_USER" != "$DEMO_BASIC_AUTH_USER" ]; then
 fi
 echo "✓ X-Demo-User correctly injected from basic auth principal"
 
+
+# --- 5. Demo UI carries the Track N·N2b NGSI-LD toggle + SDM builders ------
+# Static HTML check, no clicks needed: the deployed demo-site must offer
+# the per-scenario `ngsiLd.build()` projection and the global toggle, or
+# N·N2b hasn't actually shipped to the box this smoke is pointing at.
+step "5. demo-site carries NGSI-LD toggle + SDM scenario builders"
+PAGE=$(curl -sf --max-time 10 -u "$AUTH" "$ORIGIN/")
+echo "$PAGE" | grep -q 'id="ngsi-toggle"' \
+  || { echo "ERROR: deployed demo-site is missing the NGSI-LD toggle (N·N2b not shipped)"; exit 1; }
+echo "$PAGE" | grep -q 'urn:ngsi-ld:Invoice:' \
+  || { echo "ERROR: deployed demo-site is missing the Invoice SDM builder"; exit 1; }
+echo "$PAGE" | grep -q 'urn:ngsi-ld:Shipment:' \
+  || { echo "ERROR: deployed demo-site is missing the Shipment SDM builder"; exit 1; }
+echo "$PAGE" | grep -q 'urn:ngsi-ld:BatchRelease:' \
+  || { echo "ERROR: deployed demo-site is missing the BatchRelease SDM builder"; exit 1; }
+echo "$PAGE" | grep -q 'urn:ngsi-ld:ReinsuranceSettlement:' \
+  || { echo "ERROR: deployed demo-site is missing the ReinsuranceSettlement SDM builder"; exit 1; }
+# SDM discipline canary: parties must be Relationships to Organization
+# URNs, not inline name/LEI blobs. If a future edit drops this, catch it.
+echo "$PAGE" | grep -q 'urn:ngsi-ld:Organization:' \
+  || { echo "ERROR: deployed demo-site doesn't emit Organization URNs (SDM discipline broken)"; exit 1; }
+echo "✓ NGSI-LD toggle + 4 SDM scenario builders + Organization URNs present"
+
 printf '\n✓ demo smoke tier-A passed\n'

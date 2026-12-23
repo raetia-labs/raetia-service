@@ -231,12 +231,30 @@ POST /v1/verify-signature
 
 Exactly one of `payload_b64` / `payload_json` must be set (400 otherwise).
 
-## 9. Next tracks
+## 9. Demo UI (Track N·N2b)
 
-- **N2b** — Demo UI: per-scenario `ngsiLd.build(d)` helpers that
-  project each scenario's working document into a valid SDM entity +
-  a "Sign as NGSI-LD" toggle in the top bar. Keeps the pre-Track-N
-  `payload_b64` path as the default.
+The live demo at `demo.raetia.swiss` exercises both paths. A top-bar
+chip — **"NGSI-LD · FIWARE"** — toggles between the legacy
+`payload_b64` call and the Track-N `format=ngsi-ld` call for every
+scenario. The toggle is persisted in `localStorage` so a reload keeps
+the mode.
+
+Each scenario carries an `ngsiLd: { type, contexts, build(d) }` block.
+`build()` projects the scenario's working document into the SDM shape
+documented in §7-§8 — Relationships to `urn:ngsi-ld:Organization:<LEI>`
+for every party, `{type:"Property", value: …}` wrapping for every
+value. When the toggle is on, `POST /v1/sign` returns a `signed_entity`
+that the UI shows directly in the signature panel; tamper + verify
+still work because the entity is re-derived from the (possibly
+tampered) working doc at verify time.
+
+## 10. Next tracks
+
+- **N2c** — Submit `RaetiaSignature`, `Invoice`, `Shipment`,
+  `BatchRelease`, and `ReinsuranceSettlement` to the SDM `incubated`
+  repo as candidate data models (task #16). Order: start with
+  `RaetiaSignature` as a cross-sector Property, then `Invoice +
+  Shipment` as a new `dataModel.SupplyChain` subject proposal.
 - **N3** — Ship a Coraine context-broker sidecar + publish/subscribe
   adapter so a Raetia tenant can emit signed entities to a broker with
   one additional flag.
