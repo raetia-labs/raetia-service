@@ -26,6 +26,10 @@ pub struct Config {
     /// `GET /.well-known/raetia-ca-root.pem`. Defaults to the on-VPS
     /// path produced by `raetia-deploy/scripts/ca-init.sh`.
     pub ca_cert_path: String,
+    /// Public base URL of the service, used to build absolute `@context`
+    /// URLs in the NGSI-LD envelope (Track N·N1). Defaults to the
+    /// production API host.
+    pub public_base_url: String,
 }
 
 fn var(key: &str) -> Option<String> {
@@ -54,6 +58,10 @@ impl Config {
                 .unwrap_or(10),
             ca_cert_path: var("RAETIA_CA_PATH")
                 .unwrap_or_else(|| "/opt/raetia-deploy/data/pki/raetia-ca-root.pem".into()),
+            public_base_url: var("RAETIA_PUBLIC_BASE_URL")
+                .unwrap_or_else(|| "https://api.raetia.swiss".into())
+                .trim_end_matches('/')
+                .to_string(),
         })
     }
 }

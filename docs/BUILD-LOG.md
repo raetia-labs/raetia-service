@@ -999,6 +999,77 @@ and the pin check turns on retroactively.
 
 ---
 
+### Session · credential rotation (task #14) + ci.yml workflow_dispatch
+
+**What:** closed out the credential-leak incident filed earlier the
+same day (task #14) by rotating every value exposed in a chat
+transcript, in order of blast radius. Also added a `workflow_dispatch`
+trigger to `ci.yml` so the full push-to-main chain is operator-
+triggerable from the Actions UI, with the same seven main-only gates
+extended to accept `workflow_dispatch` alongside `push`.
+
+**How (rotation, in order):**
+
+1. **OpenBao service token.** Revoked by accessor (never typed the
+   leaked value again), minted a fresh periodic 72h token under the
+   `raetia-service` policy, updated `OPENBAO_TOKEN` in
+   `/opt/raetia-deploy/.env` via `nano`, force-recreated the service
+   container.
+2. **`RAETIA_WRITE_KEY` + `RAETIA_DEMO_WRITE_KEY`.** Generated with
+   `openssl rand -hex 32`, both set to the same value (Phase A demo
+   injects the write key via Caddy), force-recreated service + caddy.
+3. **`OPENBAO_DEV_ROOT_TOKEN`.** Orphaned config name — no code or
+   compose reference. Removed the line entirely.
+4. **`POSTGRES_PASSWORD`.** Reconciled service-side `.env` value with
+   `ALTER USER raetia WITH PASSWORD '…'` inside the postgres
+   container; fed the new password via heredoc to keep it off the
+   command line. Force-recreated postgres + service together.
+5. **`OPENCORPORATES_API_KEY`.** Revoked on opencorporates.com;
+   minted a new key; updated `.env`; force-recreated service.
+
+Also updated `SMOKE_WRITE_KEY` in GitHub repo secrets to the new
+`RAETIA_WRITE_KEY`. Verified live with the UI golden path (scenario A
+sign → receiver chain-verify → cert viewer, all five steps green)
+before marking #14 complete.
+
+**How (`workflow_dispatch`):**
+
+- `ci.yml` `on:` block grows `workflow_dispatch:` with an optional
+  cosmetic `note` input.
+- Seven main-only job gates (`image`, `scan`, `sign`, `deploy`,
+  `smoke`, `rollback`, `cli-smoke`, `db-tamper-smoke`, `demo-smoke`)
+  expanded from `event_name == 'push'` to
+  `(event_name == 'push' || event_name == 'workflow_dispatch')`.
+- `pr-smoke` stays pinned to `pull_request` only — manual full-chain
+  dispatch does not need a fresh runner-local stack.
+
+Operator can now run the full push-to-main chain from Actions UI or
+`gh workflow run ci.yml` without an empty-commit push. Use sparingly;
+for a re-verification after rotation or unseal, `gh run rerun` on the
+existing most-recent run is cheaper because it skips the image build.
+
+**Lesson:** two things interacted well today that wouldn't have a
+week ago. (1) The sealed-vault retry loop (task #12) absorbed the
+window between rotating the OpenBao token and the service picking up
+the new env — no crash-loop, no 502. (2) The `curl_or_die` /
+`curl_capture` helpers (task #10) surfaced the stale-env authentication
+failure during rotation with a clear "HTTP 500" + body instead of an
+exit-22 blackhole. Phase B·O cleanups compounded in exactly the way
+they were filed to.
+
+**Side effect:** the `.previous_digest` on the VPS now points at an
+image that embeds the pre-rotation `OPENBAO_TOKEN` (via its cached env
+block). If a rollback fires later and the retry loop keeps the service
+alive, the tokenless state shows as a transient 403 on
+`transit/sign/*` in service logs — pre-existing behaviour, worth
+noting so a future incident response doesn't misdiagnose.
+
+**Git:** `ci: enable workflow_dispatch on ci.yml` + manual VPS
+rotation work (not committed; the `.env` changes live only on the
+VPS and intentionally never leave it).
+
+---
+
 ### Session · Phase B·O #13 — rollback workflow health-check
 
 **What:** closes the honesty gap in the rollback job surfaced by the
@@ -1597,13 +1668,33 @@ plan, which it should have been from the start.
 - Phase B · E1a: **complete.** Task #8 closed with smoke steps 10–11
   and `docs/eidas/pki.md`. Known Stage 5 gap: `LEIXG-<lei>` RDN not
   populated on sandbox leaves (documented in `eidas/pki.md §7`).
+- Phase B · O: **first wave complete** (tasks #9–#13).
+  - #9: `smoke-bootstrap.sh` default LEI aligned with smoke.sh step 7 expectation.
+  - #10: `smoke.sh` now captures HTTP status + body on failure via
+    `curl_or_die` / `curl_capture` helpers; no more silent swallowed 4xx/5xx.
+  - #11: `.github/workflows/openbao-renew-check.yml` runs every 6h on
+    cron, SSHes to VPS, greps docker logs for "openbao token renewal
+    FAILED" in last 24h, fails the workflow on any hit → GitHub emails.
+  - #12: service's `ensure_transit_mounted` retries on sealed vault
+    with 5s → 60s backoff over a 15-min budget; sibling compose change
+    in raetia-deploy pins `OPENBAO_IMAGE` by digest so `docker compose
+    up` cannot surprise-recreate the openbao container.
+  - #13: rollback workflow now runs `scripts/wait-for-service-health.sh`
+    after restoring the previous image; fails the job with an
+    `::error::` annotation if `/health` never recovers to 2xx within
+    the ~2-min budget.
 - Demo at `demo.raetia.swiss`: **live**, password-gated, `noindex`,
   four scenarios, per-user sandboxes, inspector, GLEIF modal,
-  counterparty receiver modal.
-- CI pipeline: **11 jobs, all currently green** —
+  counterparty receiver modal, X.509 cert viewer on each signer.
+- CI pipeline: **12 jobs including scheduled** —
   `check ×2 · audit · image · scan · sign · deploy · smoke ·
-   cli-smoke · db-tamper-smoke · demo-smoke`, with a `rollback` job
-  gated on smoke failure.
+   cli-smoke · db-tamper-smoke · demo-smoke · pr-smoke`, with
+   `rollback` gated on smoke failure and now verifying post-rollback
+   health, plus a scheduled `openbao-renew-check` every 6h.
+- Deps: `sha2 0.11`, `ed25519-dalek 3.0`, `toml 1.2`, `vaultrs 0.8`,
+  `appleboy/scp-action 1.0.0`, `github/codeql-action 4`,
+  `actions/checkout 7` all pulled through Dependabot in this
+  session; all tests green on each.
 
 ## Pending
 
@@ -1614,9 +1705,14 @@ plan, which it should have been from the start.
 | — | ~~#9 Phase B·O — align smoke-bootstrap.sh default LEI with smoke.sh step 7~~ | **Shipped** |
 | — | ~~#10 Phase B·O — smoke.sh observability: capture HTTP status + body on curl -sf failures~~ | **Shipped** |
 | — | ~~#11 Phase B·O — Alerting on "openbao token renewal FAILED" log line~~ | **Shipped** (cron + grep + GitHub failure email) |
+| — | ~~#12 Phase B·O — service retries ensure_transit_mounted on sealed vault + compose digest pin~~ | **Shipped** (Level 1 of the three-level auto-unseal plan) |
+| — | ~~#13 Phase B·O — rollback workflow health-checks restored service~~ | **Shipped** |
+| — | ~~#14 URGENT — rotate leaked production credentials~~ | **Shipped** (OpenBao token, write key, postgres, OpenCorporates all rotated; dev-root-token line removed; SMOKE_WRITE_KEY GitHub secret updated; UI golden path verified live) |
 | #2 | Track N · N1 — NGSI-LD envelope on `POST /v1/sign` | After Phase B·E1a |
 | #3 | Track N · N2 — Smart Data Models alignment + published `@context` | After N1 |
 | #4 | Track N · N3 — Coraine sidecar + publish/subscribe adapter | After N2 |
+| Phase B·O (L2) | OpenBao automated-unseal via 1Password service account | Hold; only pull if Level 1 digest pin fails to keep OpenBao running across deploys |
+| Phase C-adjacent | OpenBao auto-unseal via Swiss-hosted KMS (Exoscale) | Phase C work, parks here as a reminder |
 | Phase B·O | `.env` split (public + secret), one-command bring-up, declarative demo state, tenant DELETE endpoint | Ongoing |
 | Phase B·E2 | RFC 3161 qualified timestamps via Swisscom Trust Services TSA | Open |
 | Phase B·E3 | vLEI partnership via a GLEIF QVI | Open |
@@ -1690,6 +1786,84 @@ docker compose … exec postgres \
 | Chain verify returns `ok: false` on the sentinel without any visible tamper | Non-canonical JSON regression | `canonical_event` serialisation drifted — unit tests catch this now. |
 | 504 Gateway Timeout on `POST /v1/tenants` with `company_ref` | OC is slow, `REQUEST_TIMEOUT_SECS` default 10s too short | `REQUEST_TIMEOUT_SECS=30` in `.env`. |
 | `bao token lookup <token>` echoes the token into shell history | Operator mistake | Always use `bao token lookup -accessor <accessor>` instead. |
+
+---
+
+### Session · Track N·N1 — NGSI-LD envelope on `POST /v1/sign`
+
+**What:** `POST /v1/sign` grew a second payload mode and an output
+envelope aimed at the FIWARE / NGSI-LD ecosystem.
+
+- Request accepts either `payload_b64` (unchanged, bytes-exact) or
+  `payload_json` (new, canonicalised via RFC 8785 JCS before signing).
+  Exactly one of the two must be set; the server returns 400s with
+  distinct error codes for the three ways to get that wrong
+  (`payload-required`, `payload-ambiguous`, `ngsi-ld-needs-json`).
+- Request also accepts `format: "raw" | "ngsi-ld"` (kebab-case,
+  default `"raw"`) and an optional `contexts: []` for extra
+  `@context` URLs. `format = "ngsi-ld"` requires `payload_json`.
+- Response adds `signed_entity: Option<Value>` — populated only on
+  the NGSI-LD path. The wrap function rebuilds `@context` to always
+  lead with the NGSI-LD core context and Raetia's own context, then
+  appends caller-supplied contexts, then anything the caller embedded
+  in `payload_json`. It defaults `id`/`type` only when absent, and
+  attaches `raetiaSignature` as a Property with algorithm, signature,
+  key / tenant / legal-name / LEI, signed-at, canonicalisation tag,
+  event hash, and event seq.
+- New route `GET /ngsi-ld/context/v1` serves Raetia's JSON-LD
+  `@context` as `application/ld+json` (one-day cache). The vocab is
+  inlined in the source so a misconfigured deploy cannot 404 it.
+- New config knob `RAETIA_PUBLIC_BASE_URL` (default
+  `https://api.raetia.swiss`) is used to build the absolute context
+  URL inside the envelope so a staging deploy can advertise its own
+  host.
+- Added four unit tests covering the wrap: object input survives,
+  defaults fire for missing id/type, non-object input gets wrapped
+  under `"value"`, and caller `@context` gets preserved (appended
+  after Raetia's).
+- `scripts/smoke.sh` now has step 12 that signs an invoice-shaped
+  JSON payload with `format=ngsi-ld` and asserts the response's
+  `signed_entity.raetiaSignature.type == "Property"` and the
+  `@context` is an array, then fetches `/ngsi-ld/context/v1` and
+  checks the content-type + that the `raetiaSignature` term is
+  defined.
+- Docs: `docs/ngsi-ld.md` (full envelope spec + example request /
+  response), `ARCHITECTURE.md §5` updated to the new request/response
+  shape for `POST /v1/sign` + the new context route.
+
+**How:**
+
+```
+# Workspace crate: new dep
+serde_jcs = "0.1"
+
+# Code
+crates/service/src/routes/sign.rs
+crates/service/src/routes/ngsi_ld_context.rs   (new)
+crates/service/src/routes/mod.rs               (wire route)
+crates/service/src/config.rs                   (public_base_url)
+
+# Smoke + docs
+scripts/smoke.sh                               (step 12)
+docs/ngsi-ld.md                                (new)
+docs/ARCHITECTURE.md                           (§5 API shape)
+```
+
+**Why now:** N·N1 is the cheapest piece of the Track N plan and makes
+every subsequent demo scenario (N·N2) and the Coraine sidecar (N·N3)
+substantially shorter — they already assume the `signed_entity` shape
+documented here. It also means the first FIWARE partner integration
+needs no translation layer on their side: `signed_entity` is literally
+the broker POST body.
+
+**Compatibility:** the pre-Track-N client stays byte-for-byte
+compatible. `payload_b64` with no `format` returns the exact same
+response it did yesterday (`signed_entity` is `skip_serializing_if =
+"Option::is_none"`).
+
+**Follow-ups (filed):** #3 N·N2 pick Smart Data Model contexts for
+the demo scenarios + publish their contexts under Raetia's host; #4
+N·N3 ship Coraine sidecar + publish adapter.
 
 ---
 

@@ -1,9 +1,10 @@
 # Raetia — architecture
 
-> As-built at the end of Phase B · E1a Stage 4. Where the design points
-> ahead (Phase B · E3 vLEI, Phase C QTSP, etc.) the forward-looking piece
-> is marked explicitly so readers can tell what is live from what is
-> planned.
+> As-built at the end of Phase B · E1a (Stage 4) + Phase B · O first
+> wave (tasks #9–#13). Where the design points ahead (Phase B · E3
+> vLEI, Phase C QTSP, Phase C KMS auto-unseal, etc.) the forward-looking
+> piece is marked explicitly so readers can tell what is live from what
+> is planned.
 >
 > Sibling docs: [`BUILD-LOG.md`](./BUILD-LOG.md) (session-by-session
 > history), [`DEPLOY.md`](./DEPLOY.md) (VPS runbook: what we ran on the
@@ -458,8 +459,29 @@ shape for the endpoints we rely on today.)
 ### Signing + provenance
 
 - `POST /v1/sign` (X-Raetia-Key)
-  - Body: `{key_id, payload_b64, actor?, policy?}`
-  - 200 → `{signature_b64, key_id, tenant_id, event: {seq, tenant_id, actor, authority, action, object, version, time, key_ref, policy, result, metadata, prev_hash_hex, hash_hex}}`
+  - Body: `{key_id, payload_b64 | payload_json, format?, contexts?, actor?, policy?}`
+    - `payload_b64` — byte-exact payload (pre-Track-N shape, still supported).
+    - `payload_json` — Track N·N1. The server canonicalises it via RFC 8785
+      JCS before signing, so counterparties re-canonicalise and verify
+      without matching whitespace, key order, or number formatting. Exactly
+      one of `payload_b64` / `payload_json` must be set.
+    - `format` — `"raw"` (default, same response as before) or `"ngsi-ld"`
+      (requires `payload_json`). On `"ngsi-ld"` the response includes a
+      `signed_entity` field carrying the payload wrapped as an NGSI-LD
+      entity with a `raetiaSignature` Property attached — ready to POST to
+      an NGSI-LD context broker.
+    - `contexts` — extra `@context` URLs to include in the NGSI-LD envelope
+      (e.g. a FIWARE Smart Data Models context for `Invoice`, `Shipment`,
+      `Device`). Only honoured for `format = "ngsi-ld"`.
+  - 200 → `{signature_b64, key_id, tenant_id, event: {…}, signed_entity?}`.
+    `signed_entity` is present only when `format = "ngsi-ld"`. See
+    `docs/ngsi-ld.md` for the envelope shape and the `raetiaSignature`
+    Property.
+
+- `GET /ngsi-ld/context/v1` (NO auth, cacheable)
+  - 200 → JSON-LD `@context` document defining the Raetia vocab
+    (`raetiaSignature` and its inner Property fields). Served as
+    `application/ld+json` with `Cache-Control: public, max-age=86400`.
 
 - `GET /v1/events?tenant_id=…&from_seq=…&limit=…` (X-Raetia-Key)
   - 200 → list of events (same shape as `event` above).
@@ -673,9 +695,16 @@ the signer's Ed25519 public key.
   compose sidecar + a thin raetia-ngsild-adapter that
   publishes/subscribes with signature verification. Parallel to
   Track E; does not block Phase B · E1a.
-- **Phase B · O** — ops hardening: `.env` split, declarative demo
-  state, one-command bring-up, Terraform / Ansible, tenant delete
-  endpoint, scoped service tokens.
+- **Phase B · O** — ops hardening. First wave shipped (tasks #9–#13):
+  smoke-bootstrap LEI alignment, `smoke.sh` HTTP status/body capture,
+  openbao-renewal check (6h cron + GitHub failure email),
+  `ensure_transit_mounted` retry-with-backoff on sealed vault +
+  compose digest pin (Level 1 of the three-level sealed-vault defence),
+  and rollback-workflow health check. Still open: `.env` split,
+  declarative demo state, one-command bring-up, Terraform / Ansible,
+  tenant DELETE endpoint, scoped service tokens, OpenBao Level 2
+  (automated unseal via 1Password service account — hold until
+  needed), OpenBao Level 3 (Swiss KMS auto-unseal — Phase C timing).
 - **Phase C** — Qualified Trust Service. Either QVI or QTSP partner
   for QES-level signatures. Apply for QEL (Qualified Electronic
   Ledger) qualification.
