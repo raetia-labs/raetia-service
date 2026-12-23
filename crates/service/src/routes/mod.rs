@@ -9,6 +9,7 @@
 mod demo;
 mod health;
 mod keys;
+mod ngsi_ld_context;
 mod sign;
 mod tenants;
 mod verify_cert_chain;
@@ -43,7 +44,8 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/.well-known/raetia-ca-root.pem",
             get(well_known::raetia_ca_root),
-        );
+        )
+        .route("/ngsi-ld/context/v1", get(ngsi_ld_context::context));
 
     #[cfg(feature = "demo")]
     {

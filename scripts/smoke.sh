@@ -434,4 +434,33 @@ jq -e '.error' /tmp/vcc-bad >/dev/null \
 rm -f /tmp/vcc-bad
 echo "ok"
 
+# --- 12. NGSI-LD envelope (Track N·N1) --------------------------------------
+# Verifies the new format=ngsi-ld path on /v1/sign returns a signed_entity
+# with a raetiaSignature Property, and that /ngsi-ld/context/v1 is served as
+# application/ld+json.
+step "12. POST /v1/sign format=ngsi-ld + GET /ngsi-ld/context/v1"
+NGSI_BODY=$(jq -cn --arg kid "$SMOKE_KEY_ID" \
+  '{key_id:$kid,
+    format:"ngsi-ld",
+    payload_json:{id:"urn:ngsi-ld:Invoice:SMOKE-1", type:"Invoice", amount:42},
+    actor:"ci-smoke", policy:"smoke-v1"}')
+NGSI_RESP=$(curl_or_die --max-time 15 -X POST "$API/v1/sign" \
+  -H "Content-Type: application/json" \
+  -H "X-Raetia-Key: $SMOKE_WRITE_KEY" \
+  -d "$NGSI_BODY")
+echo "$NGSI_RESP" | jq -e '.signed_entity.raetiaSignature.type=="Property"' >/dev/null \
+  || { echo "ERROR: NGSI-LD envelope missing raetiaSignature Property"; echo "$NGSI_RESP"; exit 1; }
+echo "$NGSI_RESP" | jq -e '.signed_entity["@context"] | type=="array"' >/dev/null \
+  || { echo "ERROR: NGSI-LD envelope missing @context array"; echo "$NGSI_RESP"; exit 1; }
+
+CTX_CT=$(curl -s -o /tmp/ngsi-ctx -w '%{content_type}' --max-time 10 "$API/ngsi-ld/context/v1")
+case "$CTX_CT" in
+  application/ld+json*) : ;;
+  *) echo "ERROR: /ngsi-ld/context/v1 served as '$CTX_CT' (want application/ld+json)"; head -c 400 /tmp/ngsi-ctx; exit 1 ;;
+esac
+jq -e '."@context".raetiaSignature' /tmp/ngsi-ctx >/dev/null \
+  || { echo "ERROR: @context missing raetiaSignature term"; head -c 400 /tmp/ngsi-ctx; exit 1; }
+rm -f /tmp/ngsi-ctx
+echo "ok"
+
 printf '\n✓ smoke passed\n'
