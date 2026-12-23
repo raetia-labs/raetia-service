@@ -439,7 +439,7 @@ echo "ok"
 # with a raetiaSignature Property, and that /ngsi-ld/context/v1 is served as
 # application/ld+json.
 step "12. POST /v1/sign format=ngsi-ld + GET /ngsi-ld/context/v1"
-NGSI_BODY=$(jq -cn --arg kid "$KEY_ID" \
+NGSI_BODY=$(jq -cn --arg kid "$SMOKE_KEY_ID" \
   '{key_id:$kid,
     format:"ngsi-ld",
     payload_json:{id:"urn:ngsi-ld:Invoice:SMOKE-1", type:"Invoice", amount:42},
