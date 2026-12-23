@@ -138,11 +138,52 @@ transform, not a different protocol.
   back out and feed it to `POST /v1/verify-signature` with the
   canonical JCS re-serialisation of the surrounding entity.
 
-## 7. Next tracks
+## 7. Scenario model mappings (Track N·N2a)
 
-- **N2** — Align the demo scenarios (`Invoice`, `Shipment`, `Device`)
-  with the matching Smart Data Models and publish their `@context` URLs
-  so partner integrations have a concrete starting point.
+Each demo scenario now maps to a Smart Data Model (where one exists)
+and ships with a Raetia extension `@context` that adds the vocab
+layered on top of it. Pair the Raetia extension and — where
+applicable — the FIWARE SDM context in the request's `contexts: []`:
+
+| Scenario   | Entity type              | SDM context                                                                             | Raetia extension                                                     |
+| ---------- | ------------------------ | --------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
+| treasury   | `Invoice`                | `https://smart-data-models.github.io/dataModel.SupplyChain/Invoice/context.jsonld`      | `https://api.raetia.swiss/ngsi-ld/context/invoice/v1`                |
+| custody    | `Shipment`               | `https://smart-data-models.github.io/dataModel.SupplyChain/Shipment/context.jsonld`     | `https://api.raetia.swiss/ngsi-ld/context/shipment/v1`               |
+| batch      | `BatchRelease` (Raetia)  | *(no public SDM)*                                                                       | `https://api.raetia.swiss/ngsi-ld/context/batch-release/v1`          |
+| insurance  | `ReinsuranceSettlement` (Raetia) | *(no public SDM)*                                                                | `https://api.raetia.swiss/ngsi-ld/context/reinsurance-settlement/v1` |
+
+`GET /ngsi-ld/context/<model>/v1` serves each extension as
+`application/ld+json` with a one-day cache. An unknown model returns
+`404` so a typo at a caller fails hard rather than letting a broker see
+a silently-wrong schema.
+
+## 8. Verifying a Track-N-signed entity
+
+`POST /v1/verify-signature` now accepts either `payload_b64` (unchanged)
+or `payload_json` (Track N·N2a). When the sender used `format=ngsi-ld`
+on `POST /v1/sign`, a counterparty verifies by sending the same JSON
+object back on this endpoint; the server JCS-canonicalises it to the
+same bytes it signed and verifies against the stored public key. No
+JCS implementation is required on the caller side.
+
+```json
+POST /v1/verify-signature
+{
+  "key_id":        "…",
+  "payload_json":  { "id": "urn:ngsi-ld:Invoice:INV-42", "type": "Invoice", "amount": { "type": "Property", "value": 1234 } },
+  "signature_b64": "…"
+}
+→ { "valid": true, "tenant_authority": { … }, … }
+```
+
+Exactly one of `payload_b64` / `payload_json` must be set (400 otherwise).
+
+## 9. Next tracks
+
+- **N2b** — Demo UI: per-scenario `ngsiLd.build(d)` helpers that
+  project each scenario's working document into a valid SDM entity +
+  a "Sign as NGSI-LD" toggle in the top bar. Keeps the pre-Track-N
+  `payload_b64` path as the default.
 - **N3** — Ship a Coraine context-broker sidecar + publish/subscribe
   adapter so a Raetia tenant can emit signed entities to a broker with
   one additional flag.

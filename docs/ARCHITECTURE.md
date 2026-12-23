@@ -479,9 +479,19 @@ shape for the endpoints we rely on today.)
     Property.
 
 - `GET /ngsi-ld/context/v1` (NO auth, cacheable)
-  - 200 → JSON-LD `@context` document defining the Raetia vocab
+  - 200 → JSON-LD `@context` document defining the core Raetia vocab
     (`raetiaSignature` and its inner Property fields). Served as
     `application/ld+json` with `Cache-Control: public, max-age=86400`.
+
+- `GET /ngsi-ld/context/<model>/v1` (NO auth, cacheable)
+  - 200 → Per-scenario extension `@context` (Track N·N2a). `<model>`
+    is one of `invoice`, `shipment`, `batch-release`,
+    `reinsurance-settlement`. Each layers Raetia-side vocab on top of
+    a FIWARE Smart Data Model (or defines the entity type itself,
+    where no public SDM exists). Served as `application/ld+json` with
+    a one-day cache. Unknown model → `404`.
+  - See `docs/ngsi-ld.md` §"Scenario model mappings" for the full
+    table of SDM → extension pairings.
 
 - `GET /v1/events?tenant_id=…&from_seq=…&limit=…` (X-Raetia-Key)
   - 200 → list of events (same shape as `event` above).
@@ -492,7 +502,13 @@ shape for the endpoints we rely on today.)
 ### Verification (public)
 
 - `POST /v1/verify-signature` (NO auth)
-  - Body: `{key_id, payload_b64, signature_b64}`
+  - Body: `{key_id, payload_b64 | payload_json, signature_b64}`
+    - `payload_b64` — unchanged.
+    - `payload_json` — Track N·N2a. The server JCS-canonicalises it to
+      the same bytes `POST /v1/sign` signed when the caller used
+      `payload_json` there, so a counterparty verifies a Track-N signed
+      entity without reproducing JCS locally. Exactly one of the two
+      must be set.
   - 200 → `{valid, reason?, key_id, tenant_id, public_key_b64, tenant_authority: {tenant_id, legal_name, lei, p_lei}}`
 
 ### Trust-anchor discovery (public)

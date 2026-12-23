@@ -1867,4 +1867,65 @@ N·N3 ship Coraine sidecar + publish adapter.
 
 ---
 
+### Session · Track N·N2a — Scenario @context routes + verify-signature payload_json
+
+**What:** the backend half of N·N2 — enough to let a Track-N signed
+entity round-trip (sign → verify) through pure JSON, and to give each
+demo scenario a stable, dereferenceable Raetia extension `@context`
+that pairs with the matching FIWARE Smart Data Model. The demo UI
+still signs via the legacy `payload_b64` path today; the UI reshape
+that actually sends SDM-shaped entities ships as N·N2b (task #15).
+
+- Four new routes under `/ngsi-ld/context/<model>/v1`, served as
+  `application/ld+json` with a one-day cache:
+  - `invoice` — Raetia terms on top of SDM `Invoice`
+    (paymentAuthorisation, payer/payee + LEI, due date).
+  - `shipment` — Raetia terms on top of SDM `Shipment`
+    (chainOfCustody, origin/destination, custody hops).
+  - `batch-release` — Raetia's own `BatchRelease` model; no public
+    SDM existed for pharma CoA.
+  - `reinsurance-settlement` — Raetia's own
+    `ReinsuranceSettlement` model; no public SDM existed.
+  - Unknown model returns `404` with a structured `{"error": "..."}`
+    body so a typo in a caller's `contexts: []` fails hard.
+  - Context routes live in `routes/ngsi_ld_context.rs`; the raw
+    JSON-LD strings are embedded in the binary so a misconfigured
+    deploy cannot 404 them.
+- `POST /v1/verify-signature` now accepts `payload_json` alongside
+  `payload_b64`. The server JCS-canonicalises `payload_json` to the
+  same bytes `POST /v1/sign` signed on the N·N1 path, so a
+  counterparty verifies a Track-N signed entity without reproducing
+  JCS locally.  Exactly-one-of validation with new `PayloadRequired`
+  / `PayloadAmbiguous` / `JcsFailed` 400 variants.
+- Unit test coverage in `ngsi_ld_context.rs`: every extension context
+  must parse as JSON and declare a `raetia` namespace under
+  `https://raetia.swiss/ns/` — guards against a typo in the raw string.
+- `scripts/smoke.sh` step 13 covers the whole N·N2a surface:
+  - For each of the four scenario contexts: 200 +
+    `application/ld+json` + the `raetia` namespace is correct.
+  - Unknown model returns `404`.
+  - End-to-end JSON round-trip: `POST /v1/sign` with `format=ngsi-ld`,
+    then `POST /v1/verify-signature` with the same `payload_json` →
+    `valid: true`.
+  - Tampered `payload_json` on verify → `valid: false` (proves JCS
+    canonicalisation is reproducing the same bytes on both ends).
+  - Ambiguous input (`payload_b64` + `payload_json` together) → 400.
+- Docs: `ngsi-ld.md` grew §7 "Scenario model mappings" (full SDM →
+  extension table) and §8 "Verifying a Track-N-signed entity";
+  `ARCHITECTURE.md §5` lists the new route and the extended
+  verify-signature body.
+
+**Why split N·N2 into 2a + 2b:** the backend half is a self-contained
+ship — new routes, new verify input, smoke coverage, docs — and
+touches no demo code. The UI half (scenario builders + toggle) is a
+long-but-shallow pass through `demo-site/index.html`. Shipping them
+together would have made the PR noisy for reviewers who only care
+about the broker-facing surface.
+
+**Compatibility:** same no-op property as N·N1. Clients using
+`payload_b64` with no `payload_json` see no change on either
+endpoint; the new input shape is additive.
+
+---
+
 End of log.
