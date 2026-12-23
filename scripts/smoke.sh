@@ -476,7 +476,22 @@ for model in invoice shipment batch-release reinsurance-settlement; do
   esac
   jq -e '."@context".raetia | startswith("https://raetia.swiss/ns/")' /tmp/ngsi-sctx >/dev/null \
     || { echo "ERROR: $model context missing raetia namespace prefix"; head -c 400 /tmp/ngsi-sctx; exit 1; }
+  # SDM discipline: schema.org namespace must be declared on every
+  # extension context so downstream JSON-LD consumers resolve the
+  # borrowed schema.org terms.
+  jq -e '."@context".schema == "https://schema.org/"' /tmp/ngsi-sctx >/dev/null \
+    || { echo "ERROR: $model context missing schema.org namespace"; head -c 400 /tmp/ngsi-sctx; exit 1; }
 done
+# Invoice + Shipment must map their entity type to the schema.org term
+# rather than mint a raetia:* one. Guards against drift away from the
+# SDM-first discipline documented in docs/ngsi-ld.md §7.
+curl -s --max-time 10 "$API/ngsi-ld/context/invoice/v1" > /tmp/ngsi-inv
+jq -e '."@context".Invoice == "schema:Invoice"' /tmp/ngsi-inv >/dev/null \
+  || { echo "ERROR: invoice context no longer maps Invoice → schema:Invoice"; cat /tmp/ngsi-inv; exit 1; }
+curl -s --max-time 10 "$API/ngsi-ld/context/shipment/v1" > /tmp/ngsi-shp
+jq -e '."@context".Shipment == "schema:ParcelDelivery"' /tmp/ngsi-shp >/dev/null \
+  || { echo "ERROR: shipment context no longer maps Shipment → schema:ParcelDelivery"; cat /tmp/ngsi-shp; exit 1; }
+rm -f /tmp/ngsi-inv /tmp/ngsi-shp
 # Unknown model → 404
 UNK_STATUS=$(curl -s -o /tmp/ngsi-sctx -w '%{http_code}' --max-time 10 "$API/ngsi-ld/context/nope/v1")
 [ "$UNK_STATUS" = "404" ] \

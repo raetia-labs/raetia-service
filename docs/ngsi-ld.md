@@ -138,19 +138,72 @@ transform, not a different protocol.
   back out and feed it to `POST /v1/verify-signature` with the
   canonical JCS re-serialisation of the surrounding entity.
 
-## 7. Scenario model mappings (Track N·N2a)
+## 7. SDM-first design discipline
+
+Everything Raetia emits on the NGSI-LD path is designed as if we were
+submitting it to Smart Data Models (SDM) today. That gates four rules
+every scenario context and every demo-UI entity-builder follows:
+
+1. **Shape** — entity types in PascalCase (`Invoice`, `Shipment`,
+   `BatchRelease`), properties in camelCase, values wrapped in
+   `{"type":"Property","value":…}` or `{"type":"Relationship","object":"urn:…"}`
+   per NGSI-LD core. No bare `{"amount": 123}`.
+2. **Reuse** — where schema.org has the term, we borrow it in the
+   `@context` (e.g. `"Invoice": "schema:Invoice"`,
+   `"trackingNumber": "schema:trackingNumber"`,
+   `"customer": { "@id": "schema:customer", "@type": "@id" }`). SDM's
+   own `Organization` model is `derivedFrom: schema.org/Organization`
+   — we use the same source.
+3. **Parties as Relationships** — payer, payee, manufacturer, cedent,
+   reinsurer, origin, destination are never inline name/LEI blobs.
+   They're Relationships to `dataModel.Organization` entities, with
+   the convention
+   ```
+   urn:ngsi-ld:Organization:<LEI>
+   ```
+   so a verifier can dereference the party from a GLEIF record or a
+   broker holding the Organization entity. The LEI is carried on the
+   Organization's own `raetia:lei` property until SDM Organization
+   gains it natively — track issue upstream rather than mint a
+   duplicate on the invoice/shipment side.
+4. **Only mint `raetia:` terms when nothing public fits** —
+   `raetiaSignature`, `chainOfCustody`, `paymentAuthorisation`,
+   `assayResults`, `treatyReference`. Each one is a candidate SDM
+   submission; we host them under `raetia.swiss/ns/<model>/v1#` so
+   they can later be re-homed under `smart-data-models.github.io/...`
+   without a URL change at the caller (we leave both resolvable).
+
+## 8. Scenario model mappings (Track N·N2a)
 
 Each demo scenario now maps to a Smart Data Model (where one exists)
 and ships with a Raetia extension `@context` that adds the vocab
 layered on top of it. Pair the Raetia extension and — where
 applicable — the FIWARE SDM context in the request's `contexts: []`:
 
-| Scenario   | Entity type              | SDM context                                                                             | Raetia extension                                                     |
-| ---------- | ------------------------ | --------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
-| treasury   | `Invoice`                | `https://smart-data-models.github.io/dataModel.SupplyChain/Invoice/context.jsonld`      | `https://api.raetia.swiss/ngsi-ld/context/invoice/v1`                |
-| custody    | `Shipment`               | `https://smart-data-models.github.io/dataModel.SupplyChain/Shipment/context.jsonld`     | `https://api.raetia.swiss/ngsi-ld/context/shipment/v1`               |
-| batch      | `BatchRelease` (Raetia)  | *(no public SDM)*                                                                       | `https://api.raetia.swiss/ngsi-ld/context/batch-release/v1`          |
-| insurance  | `ReinsuranceSettlement` (Raetia) | *(no public SDM)*                                                                | `https://api.raetia.swiss/ngsi-ld/context/reinsurance-settlement/v1` |
+All four scenario types are **candidate SDM submissions today** —
+there is no `dataModel.SupplyChain` repo; `Invoice` and `Shipment` are
+not defined anywhere in the Smart Data Models catalogue; and no
+`BatchRelease` or `ReinsuranceSettlement` exist either. The Raetia
+extension is therefore the authoritative shape for the moment, and
+each of the four maps cleanly into an `incubated/` submission later
+(see task #16).
+
+| Scenario   | Entity type              | schema.org alignment       | Raetia extension                                                     | SDM status today        |
+| ---------- | ------------------------ | -------------------------- | -------------------------------------------------------------------- | ----------------------- |
+| treasury   | `Invoice`                | `schema.org/Invoice`       | `https://api.raetia.swiss/ngsi-ld/context/invoice/v1`                | Candidate (not in SDM)  |
+| custody    | `Shipment`               | `schema.org/ParcelDelivery`| `https://api.raetia.swiss/ngsi-ld/context/shipment/v1`               | Candidate (not in SDM)  |
+| batch      | `BatchRelease`           | *(no equivalent)*          | `https://api.raetia.swiss/ngsi-ld/context/batch-release/v1`          | Candidate (not in SDM)  |
+| insurance  | `ReinsuranceSettlement`  | *(no equivalent)*          | `https://api.raetia.swiss/ngsi-ld/context/reinsurance-settlement/v1` | Candidate (not in SDM)  |
+
+Parties on every scenario are **Relationships** to
+`dataModel.Organization` entities with the URN convention
+`urn:ngsi-ld:Organization:<LEI>`. That means a signed Invoice carries
+`customer` and `provider` pointing at Organization URNs — not inline
+`{legal_name, lei}` blobs — and a signed Shipment carries `origin`,
+`destination`, and `chainOfCustody[].hopFrom` / `hopTo` the same way.
+A verifier dereferences the Organization entity from GLEIF (or a
+broker that holds it) rather than trusting values baked into the
+signed object.
 
 `GET /ngsi-ld/context/<model>/v1` serves each extension as
 `application/ld+json` with a one-day cache. An unknown model returns
