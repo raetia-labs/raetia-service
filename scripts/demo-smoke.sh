@@ -115,9 +115,24 @@ step "5. demo-site carries NGSI-LD toggle + SDM scenario builders"
 # --compressed is required: Caddy serves /srv/demo-site/index.html with
 # gzip/brotli by default. Without it curl returns the compressed bytes
 # and every grep below false-fails on the live page.
-PAGE=$(curl -sf --max-time 10 -H "Accept-Encoding: identity" -u "$AUTH" "$ORIGIN/")
+# Capture BOTH body and HTTP status so a 4xx/5xx or an empty body gives
+# us something concrete instead of 'missing N·N2b'.
+CURL_STATUS=$(curl -s --max-time 10 \
+  -H "Accept-Encoding: identity" \
+  -u "$AUTH" \
+  -w "%{http_code}" -o /tmp/demo-smoke-page "$ORIGIN/")
+PAGE=$(cat /tmp/demo-smoke-page)
+echo "  fetch: http=$CURL_STATUS  bytes=${#PAGE}"
+if [ "$CURL_STATUS" != "200" ]; then
+  echo "ERROR: fetch of $ORIGIN/ returned HTTP $CURL_STATUS. First 400 bytes:"
+  head -c 400 /tmp/demo-smoke-page; echo
+  exit 1
+fi
 echo "$PAGE" | grep -q 'id="ngsi-toggle"' \
-  || { echo "ERROR: deployed demo-site is missing the NGSI-LD toggle (N·N2b not shipped)"; exit 1; }
+  || { echo "ERROR: deployed demo-site is missing the NGSI-LD toggle (N·N2b not shipped). PAGE size=${#PAGE}. First 400 bytes:";
+       head -c 400 /tmp/demo-smoke-page; echo;
+       echo "ids in response:"; grep -o 'id="[^"]*"' /tmp/demo-smoke-page | sort -u | head -20;
+       exit 1; }
 echo "$PAGE" | grep -q 'urn:ngsi-ld:Invoice:' \
   || { echo "ERROR: deployed demo-site is missing the Invoice SDM builder"; exit 1; }
 echo "$PAGE" | grep -q 'urn:ngsi-ld:Shipment:' \
