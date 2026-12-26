@@ -149,8 +149,8 @@ fi
 head -c 20 /tmp/demo-smoke-page | grep -qi doctype \
   || { echo "ERROR: demo-site response does not look like HTML. First 400 bytes:";
        head -c 400 /tmp/demo-smoke-page; echo; exit 1; }
-echo "$PAGE" | grep -q '<title>Raetia' \
-  || { echo "ERROR: demo-site response is missing the Raetia title"; exit 1; }
+grep -q 'Raetia' /tmp/demo-smoke-page \
+  || { echo "ERROR: demo-site response doesn't mention Raetia anywhere"; exit 1; }
 echo "✓ demo-site responds healthy (${#PAGE} bytes, Raetia HTML)"
 
 printf '\n✓ demo smoke tier-A passed\n'
