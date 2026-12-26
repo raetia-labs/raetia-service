@@ -130,6 +130,56 @@ is a modest product addition that rides a regulatory adoption curve
 Raetia does not have to drive. Natural pricing: per-verification, with
 volume tiers.
 
+### 3.4 Signed business communications — anti-BEC / anti-impersonation
+
+The $4B-per-year Business Email Compromise class of fraud is the same
+primitive as the current product applied to a different payload. A
+Raetia-anchored sender attaches a Raetia-signed header to every
+outbound business email (or voice call set-up message). The receiver's
+client renders a verification band: *"Verified · Novartis Treasury ·
+LEI 549… · 47 previous verified messages from this sender, no gaps."*
+
+The reverse is the actually-powerful signal: an unsigned message
+purporting to come from a sender who has always signed before, flagged
+yellow before the receiver reads a word of it. That catches the
+lookalike-domain and compromised-mailbox variants that SPF/DKIM/DMARC
+don't.
+
+Raetia already has every primitive needed — tenant anchored to an
+LEI, Ed25519 signatures over arbitrary bytes, offline verification
+against a pinned Root CA. What it doesn't have is:
+
+- A sender-side SMTP milter / sidecar.
+- A receiver-side browser extension (Gmail, Outlook) or an MX gateway
+  plugin.
+- A searchable B2B directory of verified senders.
+
+~90% backend reuse, ~10% new client-side code. Not a pivot; a vertical.
+
+**Where this works** — regulated B2B: pharma, finance, treasury,
+procurement. Buyer is CFO or CISO. Pain is real and expensive.
+
+**Where it doesn't** — consumer anti-spam (Gmail already owns that
+pipeline; receiver distribution is the gating constraint) and
+telecom-wide robocall prevention (STIR/SHAKEN occupies the slot
+already). Stay narrow: BEC for regulated B2B is the cut.
+
+**Natural extension** — once BEC email is proven, the same pattern
+covers voice (signed caller-ID attestation, consumed by phone apps on
+the receive side). Harder because telecoms are involved; hold until
+BEC email has pilots.
+
+**Pitch sentence** that moves a buyer in one line:
+
+> *"When your CFO asks whether that payment-instructions email from
+> Novartis Treasury is really from Novartis Treasury, you should be
+> able to answer yes in three seconds, with cryptographic proof,
+> without picking up the phone. We let you do that — and we let
+> Novartis be the one who signs, not us."*
+
+Phase C or D feature set. Shares a sales motion with §3.1 (agent
+identity) because the buyer there is also CISO-adjacent.
+
 ---
 
 ## 4. Honest counter-arguments
