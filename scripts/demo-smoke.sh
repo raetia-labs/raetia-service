@@ -146,7 +146,7 @@ if [ "${#PAGE}" -lt 50000 ]; then
   head -c 400 /tmp/demo-smoke-page; echo
   exit 1
 fi
-echo "$PAGE" | head -c 20 | grep -qi '<!doctype html>' \
+head -c 20 /tmp/demo-smoke-page | grep -qi doctype \
   || { echo "ERROR: demo-site response does not look like HTML. First 400 bytes:";
        head -c 400 /tmp/demo-smoke-page; echo; exit 1; }
 echo "$PAGE" | grep -q '<title>Raetia' \
