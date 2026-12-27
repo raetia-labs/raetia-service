@@ -114,21 +114,18 @@ async function waitForSandboxReady(page: import("@playwright/test").Page) {
 
 // Switch the global NGSI-LD toggle on (or off). The underlying
 // <input id="ngsi-toggle"> is a visually-hidden checkbox (0×0,
-// opacity:0) — the styled pill around it is the real hitbox. Direct
-// .click() on the input fails Playwright's visibility gate, so we use
-// setChecked() (which drives the associated label) and fall back to a
-// forced click on the label wrap if the checkbox pattern isn't picked up.
+// opacity:0, pointer-events:none) — the styled pill label around it is
+// the real hitbox. Playwright's .click() / .setChecked() on the input
+// times out trying to make it visible; the right action is to click
+// the label wrap and let the native HTML label→input association flip
+// the checkbox for us.
 async function setNgsiToggle(
   page: import("@playwright/test").Page,
   on: boolean
 ) {
   const toggle = page.locator("#ngsi-toggle");
   if ((await toggle.isChecked()) !== on) {
-    try {
-      await toggle.setChecked(on);
-    } catch {
-      await page.locator("#ngsi-toggle-wrap").click();
-    }
+    await page.locator("#ngsi-toggle-wrap").click();
   }
   await expect(toggle).toBeChecked({ checked: on });
 }
