@@ -1981,4 +1981,60 @@ the extension context.
 
 ---
 
+### Session · Track N·N2d — Playwright headless smoke for demo UI NGSI-LD flow
+
+**What:** a new `demo-ui-smoke` CI job (tier-B) that opens the live
+demo.raetia.swiss in headless chromium and exercises the Track N·N2b
+NGSI-LD toggle end-to-end — for every scenario. Catches the class of
+regression that tier-A (`demo-smoke.sh`) can't see: changes to
+`buildSignBody` / `buildVerifyBody`, deletions of a scenario's
+`ngsiLd.build(d)`, the signed_entity preview panel wiring, or a
+localStorage persistence bug.
+
+- New folder `demo-ui-smoke/` holds the whole suite: `package.json`
+  pinning `@playwright/test@1.66.1` (older 1.49 had GHSA-7mvr-c777-76hp
+  on playwright's own browser downloader), `playwright.config.ts`
+  (chromium only, prod baseURL, basic_auth via env), and a single
+  `tests/demo-ui.spec.ts`.
+- The spec parameterises over the four scenarios. For each, it:
+  * flips the top-bar NGSI-LD toggle on and waits for the per-scenario
+    banner (which already names the SDM entity type + extension
+    context URL — asserted verbatim);
+  * clicks Sign and intercepts the POST /demo-api/v1/sign on the
+    network layer, asserting `format === "ngsi-ld"`, `payload_json.type`
+    matches the scenario's SDM entity, and `contexts[]` contains the
+    scenario's extension context;
+  * asserts the response `signed_entity` has `type` matching the SDM
+    type, `id` starting with `urn:ngsi-ld:<Type>:`, a three-entry
+    `@context` (NGSI-LD core + Raetia core + scenario extension),
+    every party rendered as a Relationship to `urn:ngsi-ld:Organization:<LEI>`
+    (both signer and verifier LEIs expected), and a `raetiaSignature`
+    Property with `algorithm: "Ed25519"` + `canonicalization: "RFC8785-JCS"`;
+  * asserts the UI's `.ngsi-signed-entity pre` panel renders;
+  * verifies → expect `.verdict-big.ok`;
+  * tampers → verifies → expects `.verdict-big.bad` (proves JCS
+    canonicalisation round-trips through the UI's rebuild path).
+- A separate test covers the toggle itself: starts from a clean
+  `clearCookies` state, asserts it's off by default, flips it on,
+  reloads, and confirms the mode survived the trip through
+  `localStorage`.
+- New CI job `demo-ui-smoke`: `needs: demo-smoke`, main-only, caches
+  npm by `demo-ui-smoke/package-lock.json`, runs `npx playwright
+  install --with-deps chromium` then `npx playwright test
+  --reporter=list`, and uploads the HTML report on failure as a
+  7-day artefact.
+
+**Why now:** every FIWARE partner integration we're lining up (SDM
+contribution in task #16, the upcoming FIWARE DSC track) consumes
+exactly the `signed_entity` shape this test pins down. Without a
+headless check in CI, the next time someone reshapes a scenario
+builder we'd learn about it from a DSC conformance failure instead
+of from our own pipeline.
+
+**Compatibility:** purely additive. Tier-A `demo-smoke` is
+unchanged; this new job runs after it on main only, same secrets.
+The N·N2b service / demo surface isn't touched.
+
+---
+
 End of log.

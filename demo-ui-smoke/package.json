@@ -1,0 +1,14 @@
+{
+  "name": "raetia-demo-ui-smoke",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Headless-chromium smoke of the demo.raetia.swiss UI. Exercises the Track N·N2b NGSI-LD toggle, the per-scenario SDM entity builders, and the sign/verify/tamper flow in each of the four scenarios. Runs in CI as the demo-ui-smoke job.",
+  "scripts": {
+    "test": "playwright test",
+    "test:headed": "playwright test --headed",
+    "install-browsers": "playwright install --with-deps chromium"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.66.1"
+  }
+}
