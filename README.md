@@ -10,8 +10,11 @@ attributable, hash-chained provenance.
 
 ```
 crates/
-  common/   # shared types (TenantId, KeyId, Event with SHA-256 chain)
-  service/  # axum HTTP service, sqlx, routes, config
+  common/         # shared types (TenantId, KeyId, Event with SHA-256 chain)
+  service/        # axum HTTP service, sqlx, routes, config
+scripts/          # bash smokes (smoke.sh, demo-smoke.sh, …)
+demo-ui-smoke/    # Playwright headless smoke of demo.raetia.swiss — see its own README.md
+docs/             # architecture, deploy runbook, NGSI-LD contract, build log
 ```
 
 Postgres schema is under `crates/service/migrations/`.
@@ -35,6 +38,21 @@ export BIND=0.0.0.0:8080
 # 3. run migrations and start
 cargo run -p raetia-service
 ```
+
+## Testing
+
+Three layers, each with its own home:
+
+| Layer                         | What it covers                                                                        | How to run locally                                        |
+| ----------------------------- | ------------------------------------------------------------------------------------- | --------------------------------------------------------- |
+| Service unit + integration    | Rust crate tests (routes, NGSI-LD wrap, chain hashing, …)                             | `cargo test --workspace`                                  |
+| Service smoke (tier-A)        | Live `api.raetia.swiss` HTTP contract — sign → verify → tamper, NGSI-LD context routes | `bash scripts/smoke.sh` (needs the `SMOKE_*` env vars)    |
+| Demo smoke (tier-A)           | Live `demo.raetia.swiss` HTTP surface — Caddy site, `/demo-api` proxy                 | `bash scripts/demo-smoke.sh` (needs `DEMO_BASIC_AUTH_*`)  |
+| Demo UI smoke (tier-B)        | Live `demo.raetia.swiss` JavaScript — NGSI-LD toggle, sign/verify/tamper in each scenario | `cd demo-ui-smoke && npx playwright test` — see [`demo-ui-smoke/README.md`](demo-ui-smoke/README.md) |
+
+All four run in CI on every push to `main`; the demo smokes are also
+tagged `workflow_dispatch` so you can rerun them without an empty
+commit.
 
 ## Endpoints (planned for Phase A PoC)
 
