@@ -159,9 +159,13 @@ test.describe("demo UI — top-bar NGSI-LD toggle (Track N·N2b)", () => {
     await expect(toggle).not.toBeChecked();
     await expect(page.locator(".ngsi-banner").first()).toBeHidden();
 
-    // Flip ON → banners visible, one per scenario.
+    // Flip ON → every scenario's banner carries the right SDM type and
+    // context URL. Only the active tab's scenario is painted (the
+    // inactive ones have display:none on .scenario), so we switch tabs
+    // before asserting visibility. That also exercises the tab switcher.
     await setNgsiToggle(page, true);
     for (const sc of SCENARIOS) {
+      await page.locator(`[data-scenario="${sc.tab}"]`).click();
       const banner = page
         .locator(`#scenario-${sc.tab}`)
         .locator(".ngsi-banner");
