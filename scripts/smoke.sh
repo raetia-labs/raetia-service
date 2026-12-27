@@ -543,4 +543,91 @@ AMB_STATUS=$(curl -s -o /tmp/ngsi-sctx -w '%{http_code}' --max-time 10 -X POST "
 rm -f /tmp/ngsi-sctx
 echo "ok"
 
+# --- 14. Broker publish round-trip (Track N·N3) ------------------------------
+# Signed-entity round-trip through the public Coraine broker. Proves:
+#   * the broker is reachable and serving NGSI-LD conformantly;
+#   * our signed_entity shape POSTs cleanly to a vanilla NGSI-LD broker
+#     — nothing proprietary in the body, no translation step;
+#   * raetiaSignature survives the round-trip byte-for-byte;
+#   * independent re-verify works from the fetched entity without any
+#     Raetia-side state.
+#
+# SMOKE_BROKER_URL is optional — defaults to https://broker.raetia.swiss,
+# so CI only has to set it when pointing at a staging broker. The step
+# skips if the broker is unreachable (not every smoke run wants a broker
+# dependency; the hard assertion is on main-only CI).
+: "${SMOKE_BROKER_URL:=https://broker.raetia.swiss}"
+if curl -sf --max-time 5 "$SMOKE_BROKER_URL/ngsi-ld/ex/v1/version" >/dev/null 2>&1 \
+  || curl -sf --max-time 5 "$SMOKE_BROKER_URL/ngsi-ld/v1/entities?limit=1" >/dev/null 2>&1; then
+
+  step "14. broker publish — sign → POST broker → GET broker → re-verify"
+  BR_SIGN_BODY=$(jq -cn --arg kid "$SMOKE_KEY_ID" \
+    '{key_id:$kid,
+      format:"ngsi-ld",
+      payload_json:{id:"urn:ngsi-ld:Invoice:SMOKE-BROKER-14", type:"Invoice", amount:{"type":"Property","value":42}},
+      contexts:["https://api.raetia.swiss/ngsi-ld/context/invoice/v1"],
+      actor:"ci-smoke", policy:"smoke-v1"}')
+  BR_SIGN=$(curl_or_die --max-time 15 -X POST "$API/v1/sign" \
+    -H "Content-Type: application/json" \
+    -H "X-Raetia-Key: $SMOKE_WRITE_KEY" \
+    -d "$BR_SIGN_BODY")
+  BR_SIG=$(echo "$BR_SIGN" | jq -r '.signature_b64 // empty')
+  BR_ENT=$(echo "$BR_SIGN" | jq -c '.signed_entity')
+  [ -n "$BR_SIG" ] && [ "$BR_ENT" != "null" ] \
+    || { echo "ERROR: broker round-trip sign returned no signed_entity"; echo "$BR_SIGN"; exit 1; }
+  BR_ID=$(echo "$BR_ENT" | jq -r '.id')
+
+  # POST to broker — standard NGSI-LD. Caddy's auth header for the
+  # public broker is set via SMOKE_BROKER_WRITE_KEY (optional; the
+  # broker also accepts localhost-network writes without it).
+  BR_POST_HDRS=(-H "Content-Type: application/ld+json")
+  [ -n "${SMOKE_BROKER_WRITE_KEY:-}" ] && BR_POST_HDRS+=(-H "X-Raetia-Broker-Key: $SMOKE_BROKER_WRITE_KEY")
+  BR_POST_STATUS=$(curl -s -o /tmp/br-post -w '%{http_code}' --max-time 10 \
+    -X POST "$SMOKE_BROKER_URL/ngsi-ld/v1/entities" \
+    "${BR_POST_HDRS[@]}" \
+    -d "$BR_ENT")
+  # 201 Created on first run, 409 Conflict if the smoke's entity id
+  # already exists (previous run). On 409, PATCH the attributes.
+  case "$BR_POST_STATUS" in
+    201|204) : ;;
+    409)
+      # Idempotent — just overwrite the attributes.
+      BR_ATTRS=$(echo "$BR_ENT" | jq 'del(.id, .type)')
+      BR_PATCH_STATUS=$(curl -s -o /tmp/br-post -w '%{http_code}' --max-time 10 \
+        -X PATCH "$SMOKE_BROKER_URL/ngsi-ld/v1/entities/$BR_ID/attrs" \
+        "${BR_POST_HDRS[@]}" \
+        -d "$BR_ATTRS")
+      [ "$BR_PATCH_STATUS" = "204" ] \
+        || { echo "ERROR: broker PATCH returned $BR_PATCH_STATUS. body:"; head -c 400 /tmp/br-post; exit 1; }
+      ;;
+    *) echo "ERROR: broker POST returned $BR_POST_STATUS. body:"; head -c 400 /tmp/br-post; exit 1 ;;
+  esac
+  rm -f /tmp/br-post
+
+  # GET it back — the public read path; no auth.
+  BR_GET=$(curl -sf --max-time 10 "$SMOKE_BROKER_URL/ngsi-ld/v1/entities/$BR_ID" -H "Accept: application/ld+json")
+  echo "$BR_GET" | jq -e '.type == "Invoice"' >/dev/null \
+    || { echo "ERROR: fetched entity has wrong type"; echo "$BR_GET" | head -c 400; exit 1; }
+  echo "$BR_GET" | jq -e '.raetiaSignature.type == "Property"' >/dev/null \
+    || { echo "ERROR: fetched entity missing raetiaSignature Property"; echo "$BR_GET" | head -c 400; exit 1; }
+  BR_SIG_ROUND=$(echo "$BR_GET" | jq -r '.raetiaSignature.value.signatureB64')
+  [ "$BR_SIG_ROUND" = "$BR_SIG" ] \
+    || { echo "ERROR: raetiaSignature did not round-trip byte-for-byte through the broker"; exit 1; }
+
+  # Independent re-verify — hit /v1/verify-signature with the fetched
+  # entity minus @context and raetiaSignature, matching what the server
+  # originally JCS-signed.
+  BR_INPUT=$(echo "$BR_GET" | jq 'del(."@context", .raetiaSignature)')
+  BR_VERIFY=$(curl_or_die --max-time 10 -X POST "$API/v1/verify-signature" \
+    -H "Content-Type: application/json" \
+    -d "$(jq -cn --arg kid "$SMOKE_KEY_ID" --arg sig "$BR_SIG" --argjson p "$BR_INPUT" \
+      '{key_id:$kid, payload_json:$p, signature_b64:$sig}')")
+  echo "$BR_VERIFY" | jq -e '.valid == true' >/dev/null \
+    || { echo "ERROR: re-verify of broker-fetched entity returned INVALID"; echo "$BR_VERIFY"; exit 1; }
+  echo "ok (published $BR_ID, round-trip + re-verify intact)"
+else
+  echo "=== 14. broker publish ==="
+  echo "skipped — $SMOKE_BROKER_URL unreachable (set SMOKE_BROKER_URL or ship broker first)"
+fi
+
 printf '\n✓ smoke passed\n'

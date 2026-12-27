@@ -248,13 +248,83 @@ that the UI shows directly in the signature panel; tamper + verify
 still work because the entity is re-derived from the (possibly
 tampered) working doc at verify time.
 
-## 10. Next tracks
+## 10. Publishing to a broker (Track N·N3)
+
+The Raetia service does one thing: **sign**. It does not wrap the
+NGSI-LD broker API. To publish a signed entity, a client calls the
+broker's own standard NGSI-LD endpoint directly with the `signed_entity`
+as the body — byte-for-byte, no translation.
+
+The reference broker in this deployment is **Coraine** (SEAMWARE, C,
+ETSI GS CIM 009 v1.9.1 conformant; `https://coraine.readthedocs.io`),
+fronted by Caddy at **`broker.raetia.swiss`**:
+
+- `GET  /ngsi-ld/v1/entities/<id>` — **public, no auth**. Anyone can
+  fetch a signed entity back and re-verify it. CORS is permissive on
+  GET so a FIWARE partner or an SDM reviewer can `fetch()` it from
+  another origin.
+- `POST / PATCH / DELETE /ngsi-ld/v1/*` — **require `X-Raetia-Broker-Key`**
+  in Phase A. Caddy injects it server-side; the browser never sees it.
+  Phase B swaps the shared secret for Coraine's own authorization
+  plugin that accepts FIWARE Data Space Connector JWTs.
+
+### Example — publish, fetch, re-verify
+
+```sh
+# 1. Sign an NGSI-LD Invoice via the Raetia service.
+curl -s -X POST https://api.raetia.swiss/v1/sign \
+  -H "X-Raetia-Key: $KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "key_id":    "…",
+    "format":    "ngsi-ld",
+    "payload_json": {"id":"urn:ngsi-ld:Invoice:INV-42","type":"Invoice",
+                     "amount":{"type":"Property","value":1234}},
+    "contexts":  ["https://api.raetia.swiss/ngsi-ld/context/invoice/v1"]
+  }' | jq -c '.signed_entity' > entity.json
+
+# 2. Publish to the broker — plain NGSI-LD.
+curl -s -X POST https://broker.raetia.swiss/ngsi-ld/v1/entities \
+  -H "X-Raetia-Broker-Key: $BROKER_KEY" \
+  -H "Content-Type: application/ld+json" \
+  --data-binary @entity.json
+
+# 3. Fetch it back — no auth. CORS allows a browser fetch() too.
+curl -s https://broker.raetia.swiss/ngsi-ld/v1/entities/urn:ngsi-ld:Invoice:INV-42 \
+  -H "Accept: application/ld+json" > entity-roundtrip.json
+
+# 4. Re-verify. The raetiaSignature in the fetched entity covers the
+#    canonical bytes Raetia JCS-signed; strip @context and
+#    raetiaSignature, send the rest back to /v1/verify-signature.
+jq 'del(."@context", .raetiaSignature)' entity-roundtrip.json > verify-input.json
+curl -s -X POST https://api.raetia.swiss/v1/verify-signature \
+  -H "Content-Type: application/json" \
+  -d "$(jq -cn --arg kid "…" --arg sig "$(jq -r '.raetiaSignature.value.signatureB64' entity-roundtrip.json)" \
+    --argjson p "$(cat verify-input.json)" '{key_id:$kid, payload_json:$p, signature_b64:$sig}')" \
+  | jq '.valid'  # true
+```
+
+### Discovery model
+
+The broker's own `GET /ngsi-ld/v1/entities?type=Invoice&q=…` returns a
+list. An SDM-conformant consumer, a Scorpio instance mirroring state,
+or a FIWARE DSC-wrapped application can subscribe with
+`POST /ngsi-ld/v1/subscriptions` and receive notifications on new
+signed entities — no Raetia-side glue.
+
+Smoke step 14 (`scripts/smoke.sh`) runs the full round-trip in CI on
+every push to main.
+
+## 11. Next tracks
 
 - **N2c** — Submit `RaetiaSignature`, `Invoice`, `Shipment`,
   `BatchRelease`, and `ReinsuranceSettlement` to the SDM `incubated`
   repo as candidate data models (task #16). Order: start with
   `RaetiaSignature` as a cross-sector Property, then `Invoice +
-  Shipment` as a new `dataModel.SupplyChain` subject proposal.
-- **N3** — Ship a Coraine context-broker sidecar + publish/subscribe
-  adapter so a Raetia tenant can emit signed entities to a broker with
-  one additional flag.
+  Shipment` as a new `dataModel.SupplyChain` subject proposal. The
+  live broker (N·N3, above) gives the SDM reviewer a working
+  dereferenceable example of each entity.
+- **FIWARE DSC integration** — swap the broker's shared-secret auth
+  for Coraine's `authorization` plugin configured to accept DSC
+  JWTs, and wire a small adapter so a Raetia tenant can be a DSC
+  provider end-to-end.

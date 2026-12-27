@@ -2037,4 +2037,60 @@ The N·N2b service / demo surface isn't touched.
 
 ---
 
+### Session · Track N·N3 — Coraine NGSI-LD broker sidecar (pure-NGSI-LD, no wrapper)
+
+**What:** stood up Coraine as an NGSI-LD context broker next to the
+service. Did **not** add any Raetia-side proxy of the broker API —
+keeping the service surface single-purpose (sign + verify + chain) was
+a hard constraint re-stated by Chandra mid-session. Clients publish and
+subscribe to the broker directly via standard NGSI-LD; the broker-side
+auth is a Caddy-injected shared secret in Phase A, a DSC JWT in Phase B.
+
+- `raetia-deploy` (separate PR, already merged): new `broker` service
+  in docker-compose (`quay.io/seamware/coraine:testing`, pinned via
+  `BROKER_IMAGE` in `.env`), `broker.raetia.swiss` Caddy site (public
+  GET, authed POST/PATCH/DELETE), `/demo-api/broker/*` reverse-proxy on
+  demo.raetia.swiss so the demo UI can publish without seeing the
+  broker write key, demo-site "Publish to broker" chip wired to post
+  the `signed_entity` after a successful sign.
+- `scripts/smoke.sh` step 14 (this PR): sign → `POST
+  broker.raetia.swiss/ngsi-ld/v1/entities` → `GET
+  broker.raetia.swiss/ngsi-ld/v1/entities/<id>` → `POST
+  /v1/verify-signature` on the fetched entity. Asserts the
+  `raetiaSignature.value.signatureB64` is byte-identical before and
+  after the broker round-trip, and that an independent re-verify
+  returns `valid:true`. Skips (not fails) if the broker is unreachable
+  so dev runs without a broker still work.
+- `docs/ngsi-ld.md` §10 "Publishing to a broker (Track N·N3)" with a
+  worked sign → publish → fetch → re-verify example; §11 is now the
+  Next tracks list (N·N2c + DSC).
+- `docs/ARCHITECTURE.md` — not touched; the broker lives in raetia-deploy
+  and the service has no new routes to list.
+
+**Design principle re-stated:** Raetia does one thing — sign bytes with
+a verified-identity key and append to a hash-chained provenance log.
+The broker speaks pure NGSI-LD. Everything that talks to the broker
+(demo UI, smoke, future DSC consumers) goes through the broker's own
+API; Raetia never shadow-implements NGSI-LD endpoints. That keeps the
+Raetia service surface small, the SDM submissions straightforward, and
+the Phase B DSC swap a one-line Caddy change rather than a code
+rewrite.
+
+**Not shipped in this PR (deliberately):**
+- No `POST /v1/publish` on the service.
+- No `publish_to_broker` flag on `/v1/sign`.
+- No `tenants.broker_url` column.
+- No `BrokerClient` in the service. The service doesn't know the
+  broker exists.
+
+**Phase B / follow-ups:**
+- Pin the Coraine image to an immutable `<version>-<date>-<sha>` tag
+  once we've burned in `:testing` for a week.
+- Wire Coraine's `authorization` plugin for DSC JWT validation when
+  the DSC track lands.
+- Add a demo-ui-smoke step that ticks the broker chip and asserts the
+  published entity is retrievable from `broker.raetia.swiss`.
+
+---
+
 End of log.
