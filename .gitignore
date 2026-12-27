@@ -17,3 +17,9 @@ Cargo.lock.bak
 # Build artefacts
 *.pem
 *.key
+
+# Node / Playwright (demo-ui-smoke)
+demo-ui-smoke/node_modules/
+demo-ui-smoke/playwright-report/
+demo-ui-smoke/test-results/
+demo-ui-smoke/blob-report/
