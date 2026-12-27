@@ -681,3 +681,45 @@ jobs:
           DEMO_BASIC_AUTH_USER:  ${{ secrets.DEMO_BASIC_AUTH_USER }}
           DEMO_BASIC_AUTH_PASS:  ${{ secrets.DEMO_BASIC_AUTH_PASS }}
         run: bash scripts/demo-smoke.sh
+
+  demo-ui-smoke:
+    # Tier-B demo smoke (Track N·N2d): headless chromium that opens
+    # demo.raetia.swiss and exercises the NGSI-LD toggle + the per-
+    # scenario SDM entity builders + the sign / verify / tamper flow
+    # for each of the four scenarios. Complements demo-smoke, which
+    # only checks the HTTP shape. Catches regressions in the demo
+    # UI's JavaScript (buildSignBody, scenario.ngsiLd.build, the
+    # signed_entity preview panel) that tier-A can't see — and that
+    # the FIWARE DSC integration (task #16 + the upcoming DSC track)
+    # will depend on being correct end-to-end.
+    needs: demo-smoke
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: demo-ui-smoke
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: demo-ui-smoke/package-lock.json
+      - name: install deps
+        run: npm ci
+      - name: install chromium
+        run: npx playwright install --with-deps chromium
+      - name: playwright test
+        env:
+          DEMO_URL:              https://demo.raetia.swiss
+          DEMO_BASIC_AUTH_USER:  ${{ secrets.DEMO_BASIC_AUTH_USER }}
+          DEMO_BASIC_AUTH_PASS:  ${{ secrets.DEMO_BASIC_AUTH_PASS }}
+          CI:                    "1"
+        run: npx playwright test --reporter=list
+      - name: upload playwright report on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: demo-ui-smoke/playwright-report
+          retention-days: 7
