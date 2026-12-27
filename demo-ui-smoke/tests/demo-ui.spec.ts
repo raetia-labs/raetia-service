@@ -112,30 +112,48 @@ async function waitForSandboxReady(page: import("@playwright/test").Page) {
   await expect(page.locator("#ngsi-toggle-wrap")).toBeVisible();
 }
 
-// Switch the global NGSI-LD toggle on (or off). Reads the checkbox's
-// current state so the helper is idempotent.
+// Switch the global NGSI-LD toggle on (or off). The underlying
+// <input id="ngsi-toggle"> is a visually-hidden checkbox (0×0,
+// opacity:0) — the styled pill around it is the real hitbox. Direct
+// .click() on the input fails Playwright's visibility gate, so we use
+// setChecked() (which drives the associated label) and fall back to a
+// forced click on the label wrap if the checkbox pattern isn't picked up.
 async function setNgsiToggle(
   page: import("@playwright/test").Page,
   on: boolean
 ) {
   const toggle = page.locator("#ngsi-toggle");
-  const current = await toggle.isChecked();
-  if (current !== on) {
-    await toggle.click();
+  if ((await toggle.isChecked()) !== on) {
+    try {
+      await toggle.setChecked(on);
+    } catch {
+      await page.locator("#ngsi-toggle-wrap").click();
+    }
   }
   await expect(toggle).toBeChecked({ checked: on });
 }
 
 test.describe.configure({ mode: "parallel" });
 
+// Playwright keeps one BrowserContext per worker; cookies AND localStorage
+// survive across tests on that worker. Clear both before each test so a
+// previous run's "NGSI-LD on" doesn't poison the one that's expecting
+// the default off state. clearCookies() alone is not enough.
+test.beforeEach(async ({ context, page }) => {
+  await context.clearCookies();
+  // We need a page open on the origin before we can touch its localStorage.
+  // Navigate to about:blank first so goto("/") below is always the first
+  // "real" navigation of the test, and then clear storage via init script
+  // that fires on every navigation to demo.raetia.swiss.
+  await context.addInitScript(() => {
+    try { localStorage.clear(); sessionStorage.clear(); } catch {}
+  });
+});
+
 test.describe("demo UI — top-bar NGSI-LD toggle (Track N·N2b)", () => {
   test("renders once the sandbox is up and persists across reloads", async ({
     page,
-    context,
   }) => {
-    // Start from a clean slate so we're not leaning on a previous
-    // viewer's localStorage.
-    await context.clearCookies();
     await page.goto("/");
     await waitForSandboxReady(page);
 
