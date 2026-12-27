@@ -132,20 +132,11 @@ async function setNgsiToggle(
 
 test.describe.configure({ mode: "parallel" });
 
-// Playwright keeps one BrowserContext per worker; cookies AND localStorage
-// survive across tests on that worker. Clear both before each test so a
-// previous run's "NGSI-LD on" doesn't poison the one that's expecting
-// the default off state. clearCookies() alone is not enough.
-test.beforeEach(async ({ context, page }) => {
-  await context.clearCookies();
-  // We need a page open on the origin before we can touch its localStorage.
-  // Navigate to about:blank first so goto("/") below is always the first
-  // "real" navigation of the test, and then clear storage via init script
-  // that fires on every navigation to demo.raetia.swiss.
-  await context.addInitScript(() => {
-    try { localStorage.clear(); sessionStorage.clear(); } catch {}
-  });
-});
+// Each test gets a fresh BrowserContext by default (Playwright's model),
+// so cookies, cache, and localStorage are empty at the start. We used to
+// add an init script here to clear storage on every navigation, but that
+// broke the toggle-persistence-across-reload assertion below — the init
+// script wiped the flag we'd just set. Trust Playwright's isolation.
 
 test.describe("demo UI — top-bar NGSI-LD toggle (Track N·N2b)", () => {
   test("renders once the sandbox is up and persists across reloads", async ({
