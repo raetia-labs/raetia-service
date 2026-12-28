@@ -2093,4 +2093,123 @@ rewrite.
 
 ---
 
+## 2026-12-29 — Track N·N2c (SDM submissions) + Phase B·O #17 interim (seal watch via kChat) + credential drift fix
+
+Three parallel strands landed today.
+
+### N·N2c — 5 Smart Data Model PRs on `smart-data-models/incubated`
+
+All five opened under contributor **Chayus Holdings GmbH** (Zurich,
+CH; LEI applied for via BFS, status pending), from user `ccsr`
+(developer@chayus.com):
+
+| PR | Model | Folder | Notes |
+|---|---|---|---|
+| [#287](https://github.com/smart-data-models/incubated/pull/287) | **RaetiaSignature** | `CROSSSECTOR/Trust/` | New subject folder. Ed25519 over RFC 8785 JCS. GLEIF LEI pattern enforced. |
+| [#288](https://github.com/smart-data-models/incubated/pull/288) | **Invoice** | `CROSSSECTOR/SupplyChain/` | New subject folder. Distinct from SMARTHEALTH FHIR Invoice. |
+| [#289](https://github.com/smart-data-models/incubated/pull/289) | **Shipment** | `CROSSSECTOR/SupplyChain/` | Cold-chain fields, relationships to Invoice + BatchRelease. |
+| [#290](https://github.com/smart-data-models/incubated/pull/290) | **BatchRelease** | `CROSSSECTOR/SupplyChain/` | QP / food-safety / chemical release, no embedded signature. |
+| [#291](https://github.com/smart-data-models/incubated/pull/291) | **ReinsuranceSettlement** | `CROSSSECTOR/Finance/` | New subject folder. Cedent, reinsurer, broker all LEI-identified. |
+
+Common principles across the five: GLEIF LEI as identity anchor,
+no embedded signatures (attestation always rides a separate
+RaetiaSignature entity), broker.raetia.swiss cited as live
+reference.
+
+Discussion issue drafted on `smart-data-models/data-models` to
+flag the set to SDM maintainers.
+
+### Demo site Open Standards strip
+
+`raetia-deploy/demo-site/index.html` gained a `.standards` section
+under the WHO/WHAT/PROOF/TRAIL cards. Left block: NGSI-LD ·
+ETSI GS CIM 009 v1.9.1 + live `broker.raetia.swiss` chip + RFC 8785
+JCS + Ed25519. Right block: five amber "incubating" chips linking
+to the PRs above. Each chip carries a tooltip tying the model to
+the demo scenario it backs. When an SDM PR merges, flip
+`class="std-chip incubating"` → `class="std-chip live"` and
+re-point the href. Live on demo.raetia.swiss as of the merge of
+raetia-deploy PR #15.
+
+### Phase B·O #17 interim — openbao-seal-watch workflow
+
+Investigated the full auto-unseal plan. Infomaniak Barbican
+(OpenStack KMS) is the target — Infomaniak's docs at
+`docs.infomaniak.cloud/identity/policies/barbican/` confirm it's
+available on their Public Cloud as a bundled service (no separate
+line item). OpenBao has no native Barbican seal driver, so the
+Phase 2 integration is a sidecar that fetches shards via an
+OpenStack Application Credential and pipes them into
+`bao operator unseal`. **Parked** until the "Raetia" Public Cloud
+project on Chayus's Manager finishes provisioning (status
+`Processing` as of this log entry).
+
+Shipped as interim mitigation: `.github/workflows/openbao-seal-watch.yml`
+on cron `*/5 * * * *`. Flow:
+
+1. `curl https://api.raetia.swiss/readyz` from the GitHub runner.
+   If 200, exit 0 — most runs end here.
+2. On non-200: SSH to VPS, run `bao status`, classify as one of
+   `sealed` / `unsealed-but-readyz-red` / `container-missing` /
+   `bao-status-failed`.
+3. POST a classification-specific message to kChat via incoming
+   webhook (secret `KCHAT_ALERT_WEBHOOK_URL`).
+4. `exit 1` so GitHub emails `developer@chayus.com` on the
+   failed scheduled workflow — belt-and-braces alongside the kChat
+   push.
+
+Replaces the 26-min manual-detection window observed on the
+2026-12-24 Shamir-unseal event with a 5–10 min automated one.
+
+### Infomaniak kSuite + kChat setup (one-time)
+
+- Logged in to Manager as Chayus Holdings GmbH legal rep.
+- Verified kChat is active on the kSuite subscription (expires
+  Dec 11, 2027). 1/200 users, 1/10 public channels.
+- Created private channel `#raetia-ops-alerts`, added incoming
+  webhook titled "OpenBao seal watcher", username `raetia-ops`,
+  locked to the channel. URL stored in 1Password + set as the
+  GitHub Actions secret above.
+- **Unlinked** `raetia.swiss` from kSuite. The domain-add had
+  triggered an `autoconfig` CNAME collision (Hostpoint already
+  owns `autoconfig.raetia.swiss` for the marketing site's mail
+  autodiscovery). Since kChat webhooks and the web UI work on
+  Infomaniak's default subdomains, the custom domain was pure
+  cosmetic — dropped the collision instead of paying the
+  mail-hosting-migration cost. kChat stays at
+  `ksuite.infomaniak.com/2660913/kchat/chayus-holdings-gmbh/`.
+
+### ci-smoke credential drift — fixed
+
+A `smoke-live.yml` run was failing at step 3 of `demo-smoke.sh`
+with curl exit 22. Direct `GET /health` returned 200;
+`/demo-api/health` through the Caddy basic-auth gate returned 401.
+Diagnosis: the `BCRYPT_CI_SMOKE` hash in the VPS `.env` had
+drifted from the `DEMO_BASIC_AUTH_PASS` GitHub secret — probably
+since #14's leak rotation, which covered OpenBao + write key +
+Postgres + OpenCorporates but missed this one because
+`BCRYPT_CI_SMOKE` had been added to `.env` out-of-band after the
+rotation runbook was last updated.
+
+Fix: rotated the password, synced all three places atomically
+(1Password, GitHub secret, VPS `.env`), restarted Caddy. Smoke
+now green. Runbook added as `docs/DEPLOY.md` §"Rotate the
+`ci-smoke` CI credential (three-way sync)" so future rotations
+can't silently miss this credential.
+
+**Follow-ups:**
+
+- When the SDM PRs merge, update the demo-site strip chips from
+  `.incubating` (amber) to `.live` (green) with hrefs pointing at
+  the published catalogue entries.
+- When the Infomaniak Public Cloud "Raetia" project goes active,
+  build the Barbican-backed auto-unseal sidecar and migrate
+  OpenBao's seal driver from Shamir to that pattern. The
+  seal-watch workflow stays useful after that ships — it catches
+  non-seal red states too.
+- kChat mobile app install (currently on FreeOTP setup wait)
+  closes the push side of the alert.
+
+---
+
 End of log.

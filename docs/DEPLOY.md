@@ -518,24 +518,191 @@ docker compose -f compose/docker-compose.yml --env-file .env up -d service caddy
 Clients (`raetiactl`, the bootstrap scripts) need the new value too —
 distribute it out-of-band.
 
-### Add a demo viewer
+### Rotate the `ci-smoke` CI credential (three-way sync)
+
+The `ci-smoke` basic-auth user is used by the `smoke-live.yml` GitHub
+Action to hit `demo.raetia.swiss` from the runner. Unlike the human
+viewer accounts (`chandra`, `demo-viewer`), this credential lives in
+three places that **must all be rotated together**:
+
+| Location | Form | Who writes it |
+|---|---|---|
+| 1Password → "Raetia CI smoke" | Plaintext | Human, manually |
+| GitHub secret `DEMO_BASIC_AUTH_PASS` (raetia-service repo) | Plaintext | `gh secret set` |
+| VPS `/opt/raetia-deploy/.env` → `BCRYPT_CI_SMOKE` | Base64-encoded bcrypt hash of the plaintext | SSH + sed |
+
+If any one drifts, `smoke-live.yml` 401s at step 3 of `demo-smoke.sh`
+and the whole run exits 22. Silent drift class: can happen on any
+earlier rotation that forgets one of the three (this bit us during
+Phase B·O #14 — the leak-rotation covered OpenBao + write keys +
+Postgres + OpenCorporates but missed `BCRYPT_CI_SMOKE` because it
+had been added to `.env` out-of-band).
+
+Caddy 2.7+ requires the **base64-encoded** bcrypt hash in
+`basic_auth`, not the raw `$2a$14$…` string. The rotation generates
+both forms in one step so they can't drift from each other.
 
 ```bash
-# from laptop
-docker run --rm caddy caddy hash-password --plaintext 'their-password'
+# --- 1. Generate a new password + its base64-bcrypt hash ---------
+NEW_PASS=$(openssl rand -base64 48 | tr -d '=+/' | head -c 32)
+RAW_HASH=$(python3 -c '
+import bcrypt, sys
+print(bcrypt.hashpw(sys.argv[1].encode(), bcrypt.gensalt(rounds=14)).decode())
+' "$NEW_PASS")
+B64_HASH=$(printf "%s" "$RAW_HASH" | base64 | tr -d "\n")
 
-# on VPS
-cd /opt/raetia-deploy
-git stash push caddy/sites.d/demo.raetia.swiss.caddy -m "vps bcrypt hash"
-git pull --ff-only origin main
-git stash pop
-# → add the `user hash` line under basic_auth
-docker compose -f compose/docker-compose.yml --env-file .env exec \
-  caddy caddy reload --config /etc/caddy/Caddyfile
+# --- 2. Store plaintext in 1Password manually -------------------
+# Item: "Raetia CI smoke (ci-smoke user)"
+# Username: ci-smoke
+# Password: $NEW_PASS
+# URL: https://demo.raetia.swiss
+
+# --- 3. Update the GitHub secret --------------------------------
+gh secret set DEMO_BASIC_AUTH_PASS \
+  --repo raetia-labs/raetia-service \
+  --body "$NEW_PASS"
+
+# --- 4. Update the VPS .env and restart Caddy -------------------
+# Use a heredoc with vars pre-interpolated locally (double quotes
+# around the ssh arg so $B64_HASH expands LOCALLY), so the remote
+# shell sees the literal hash, not the variable name.
+ssh raetia@200.234.77.205 "
+  set -e
+  cd /opt/raetia-deploy
+  if grep -q '^BCRYPT_CI_SMOKE=' .env; then
+    sed -i 's#^BCRYPT_CI_SMOKE=.*#BCRYPT_CI_SMOKE=$B64_HASH#' .env
+  else
+    echo 'BCRYPT_CI_SMOKE=$B64_HASH' >> .env
+  fi
+  grep '^BCRYPT_CI_SMOKE=' .env
+  docker compose -f compose/docker-compose.yml --env-file .env up -d caddy
+"
+
+# --- 5. Verify end-to-end from your laptop ----------------------
+curl -i -s --max-time 10 \
+  -u "ci-smoke:$NEW_PASS" \
+  https://demo.raetia.swiss/demo-api/health
+# Expect HTTP/2 200 and body {"db":true,"status":"healthy"}
+
+# --- 6. Re-trigger CI -------------------------------------------
+gh workflow run smoke-live.yml --repo raetia-labs/raetia-service
+```
+
+### Alerting on a sealed OpenBao (kChat + GitHub email)
+
+`.github/workflows/openbao-seal-watch.yml` runs every 5 minutes and:
+
+1. Curls `https://api.raetia.swiss/readyz`. If 200, exits 0.
+2. On non-200, SSHes to the VPS and runs `bao status` to classify
+   the failure (`sealed`, `unsealed-but-readyz-red`,
+   `container-missing`, `bao-status-failed`).
+3. POSTs a classification-specific message to a kChat incoming
+   webhook (channel `#raetia-ops-alerts` on Chayus Holdings GmbH's
+   kSuite).
+4. Exits non-zero so GitHub also emails the repo owner
+   (`developer@chayus.com`) on the scheduled-workflow failure.
+
+This is the interim mitigation for Phase B·O #17. It replaces a
+26-minute manual detection window (observed on the 2026-12-24
+Shamir-unseal event) with a 5–10 minute automated window. Full
+auto-unseal via Infomaniak Barbican is deferred until the Public
+Cloud project under Chayus Holdings GmbH finishes provisioning.
+
+**Required secrets** on raetia-labs/raetia-service:
+
+| Secret | Value | Source |
+|---|---|---|
+| `KCHAT_ALERT_WEBHOOK_URL` | `https://kchat.infomaniak.com/hooks/<id>` | kChat → `#raetia-ops-alerts` → channel menu → Integrations → Incoming Webhooks → Add. Title: "OpenBao seal watcher". Lock to channel = on. Username = `raetia-ops`. |
+| `DEPLOY_SSH_HOST`, `DEPLOY_SSH_USER`, `DEPLOY_SSH_KEY` | as used by every other VPS-touching workflow | reused — no new secret needed |
+
+**Setup of the kChat channel + webhook (one-time):**
+
+1. Sign in to kChat at `https://ksuite.infomaniak.com/2660913/kchat/chayus-holdings-gmbh/`
+   with the Infomaniak account tied to Chayus Holdings GmbH
+   (`developer@chayus.com`; 2FA via Infomaniak Authenticator or
+   FreeOTP). The team slug `chayus-holdings-gmbh` and Manager org
+   id `2660913` are stable.
+2. Sidebar → **Add channels → Create new channel**.
+   Name: `raetia-ops-alerts`. Type: **Private**. Purpose: "Automated
+   alerts from GitHub Actions."
+3. Jump directly to the webhook-create form at
+   `https://ksuite.infomaniak.com/2660913/kchat/chayus-holdings-gmbh/integrations/incoming_webhooks/add`
+   (the equivalent clickpath is: top-left workspace menu →
+   **Integrations → Incoming Webhooks → Add**). Fill in:
+   - **Title**: `OpenBao seal watcher`
+   - **Description**: one-liner describing the GitHub Actions
+     cron source — helps future-you remember which integration
+     this is
+   - **Channel**: `raetia-ops-alerts` (native `<select>` — focus
+     and press `r` to jump to it if the dropdown doesn't open on
+     click; this is a cross-origin iframe quirk in Chrome)
+   - **Lock to this channel**: on (so a compromised URL can't post
+     elsewhere in the workspace)
+   - **Username**: `raetia-ops`
+   - **Save**. Infomaniak lands you on `/integrations/confirm`
+     with the webhook URL on screen.
+4. Copy the webhook URL (treat as a bearer token — it grants post
+   access to the channel). The URL stays valid until revoked from
+   the same page; rotating means deleting + re-adding the webhook
+   and updating the GitHub secret.
+5. Stash in 1Password: new item "Raetia kChat ops-alerts webhook",
+   type Secret, URL `https://kchat.infomaniak.com`.
+6. `gh secret set KCHAT_ALERT_WEBHOOK_URL --repo raetia-labs/raetia-service --body '<URL>'`.
+7. Smoke-test from the terminal (optional but fast confirmation):
+   ```bash
+   curl -X POST -H 'Content-Type: application/json' \
+     --data '{"username":"raetia-ops","text":":rocket: webhook wired up"}' \
+     '<URL>'
+   ```
+   The message appears in `#raetia-ops-alerts` immediately.
+
+**Receiving the alert.** The channel uses Infomaniak's default
+subdomain; raetia.swiss is **not** linked to kSuite (the custom
+domain was unlinked on 2026-12-29 due to an `autoconfig` CNAME
+collision with Hostpoint — mail stays at Hostpoint). Push
+notifications require the kChat mobile or desktop app from
+Infomaniak; email on every post requires opting in under
+Channel → Notification preferences.
+
+**Testing the alert path without an actual seal.** Run the workflow
+by hand: Actions → `openbao-seal-watch` → **Run workflow**. On a
+healthy service the run exits at step 1 with
+`ok — api.raetia.swiss/readyz returned 200` and does **not** ping
+kChat. To exercise the alert path, point the workflow at a bogus
+URL for one run, or stop the openbao container briefly on the VPS
+(`docker stop raetia-openbao-1` → wait one cron cycle → restart +
+unseal).
+
+### Add a demo viewer
+
+Human viewers (not CI) live directly in the Caddyfile via a
+`BCRYPT_<USER>` env var — same base64-bcrypt pattern as `ci-smoke`
+(see the rotation runbook above for why base64 is required by
+Caddy 2.7+). Steps:
+
+```bash
+# from laptop — generate BOTH plaintext and base64-bcrypt in one go
+NEW_PASS=$(openssl rand -base64 48 | tr -d '=+/' | head -c 32)
+RAW_HASH=$(python3 -c '
+import bcrypt, sys
+print(bcrypt.hashpw(sys.argv[1].encode(), bcrypt.gensalt(rounds=14)).decode())
+' "$NEW_PASS")
+B64_HASH=$(printf "%s" "$RAW_HASH" | base64 | tr -d "\n")
+echo "Password: $NEW_PASS"
+echo "Hash:     $B64_HASH"
+
+# → store $NEW_PASS in the viewer's 1Password entry
+# → add BCRYPT_NEW_VIEWER=<hash> to /opt/raetia-deploy/.env
+# → add `new-viewer {$BCRYPT_NEW_VIEWER}` under basic_auth {} in
+#   raetia-deploy/caddy/sites.d/demo.raetia.swiss.caddy and PR it
+# → after both are in: docker compose up -d caddy on the VPS
 ```
 
 Each basic-auth principal gets their own isolated sandbox tenants on
-first login (see `ARCHITECTURE.md §9`).
+first login (see `ARCHITECTURE.md §9`). Never commit a raw hash to
+the Caddyfile — keep hashes in `.env` only so `git pull` on the VPS
+doesn't collide with per-host state and the deploy workflow stays
+autonomous.
 
 ### Update the demo site HTML
 
