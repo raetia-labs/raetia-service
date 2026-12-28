@@ -171,3 +171,14 @@ jobs:
                --data @/tmp/payload.json \
                --max-time 15 \
                "$WEBHOOK"
+
+      # Step 4 — fail the job so GitHub also emails the repo owner
+      # (developer@chayus.com). Belt-and-braces alongside kChat so a
+      # missed phone notification is still caught over email. Only
+      # genuine alert states exit non-zero; a happy /readyz=200 run
+      # exits 0 above and this step is skipped.
+      - name: Exit non-zero so GitHub emails on scheduled-workflow failure
+        if: steps.probe.outputs.status != '200'
+        run: |
+          echo "::error::readyz non-200 on api.raetia.swiss (classification=${{ steps.classify.outputs.classification || 'ssh-skipped' }}); kChat alert posted; failing the job so GitHub emails the repo owner."
+          exit 1
