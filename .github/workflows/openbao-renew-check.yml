@@ -58,7 +58,16 @@ jobs:
           # us equivalent safety without that landmine.
           script_stop: false
           script: |
-            set -euo pipefail
+            # set -eu only — NOT pipefail. grep exits 1 on zero matches
+            # and several pipelines below expect that as the happy path
+            # (healthy container has no 'openbao token renewal FAILED'
+            # lines, often no 'renewed' lines yet right after a restart).
+            # With pipefail the SUCCESSES= line below would bubble a 1
+            # out of the subshell, set -e would kill the script between
+            # the StartedAt echo and the final 'ok' line, and the job
+            # would fail silently with no diagnostic output. Bit us on
+            # task #20's first dispatch — 23:14 UTC 2026-12-29.
+            set -eu
 
             # Current container's start time — anything in the log
             # buffer with a timestamp strictly before this belongs to
@@ -72,13 +81,16 @@ jobs:
             # Each log line starts with an ISO 8601 UTC timestamp like
             # 2026-12-29T22:51:42.794055Z. awk column 1 is that token;
             # lexicographic comparison works correctly on ISO 8601.
+            # Each grep is wrapped in a brace group with `|| true` so a
+            # zero-match exit can't propagate out of the pipeline.
             ALL_FAILS=$(docker logs --since 24h raetia-service-1 2>&1 \
-              | grep -F "openbao token renewal FAILED" || true)
+              | { grep -F "openbao token renewal FAILED" || true; })
 
             POST=$(printf '%s\n' "$ALL_FAILS" \
               | awk -v s="$STARTED" 'NF && $1 >= s')
             PRE_COUNT=$(printf '%s\n' "$ALL_FAILS" \
-              | awk -v s="$STARTED" 'NF && $1 < s' | wc -l | tr -d ' ')
+              | awk -v s="$STARTED" 'NF && $1 < s' \
+              | awk 'END {print NR+0}')
 
             if [ "$PRE_COUNT" -gt 0 ]; then
               echo "note: $PRE_COUNT FAILED line(s) in the buffer predate the current container StartedAt — ignoring as stale (previous container generation)."
@@ -101,8 +113,9 @@ jobs:
             # Also surface a positive signal so the log is readable
             # on manual (workflow_dispatch) runs. Count renewed lines
             # from the current container only to match the failure
-            # scoping above.
+            # scoping above. Same grep-may-be-empty guard pattern.
             SUCCESSES=$(docker logs --since 24h raetia-service-1 2>&1 \
-              | grep -F "openbao token renewed" \
-              | awk -v s="$STARTED" 'NF && $1 >= s' | wc -l | tr -d ' ')
+              | { grep -F "openbao token renewed" || true; } \
+              | awk -v s="$STARTED" 'NF && $1 >= s' \
+              | awk 'END {print NR+0}')
             echo "ok — $SUCCESSES successful renewals in current container, 0 failures"
