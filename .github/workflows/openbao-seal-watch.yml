@@ -10,7 +10,7 @@
 # change.
 #
 # Flow per run:
-#   1. Curl https://api.raetia.swiss/readyz. If 200, exit ok — service
+#   1. Curl https://api.raetia.swiss/health. If 200, exit ok — service
 #      is healthy, OpenBao is reachable and signing works.
 #   2. If non-200, SSH into VPS and ask OpenBao directly for its seal
 #      status so the alert can distinguish "sealed vault" from "other
@@ -53,28 +53,36 @@ jobs:
       # Step 1 — cheap HTTPS probe. If this passes, the whole run exits
       # without touching SSH. 288 runs/day means we care about the
       # happy-path cost.
-      - name: Probe /readyz on api.raetia.swiss
+      #
+      # We hit /health, not /readyz. The service's routes/mod.rs only
+      # registers /health and /. /readyz looks obvious but isn't shipped.
+      # Hitting a non-existent path returns 404 from Caddy and makes
+      # every cron run falsely classify as "service red" — which is
+      # exactly the failure mode we saw on the first real runs after
+      # launch. If/when the service adds a proper /readyz that also
+      # verifies OpenBao reachability, switch back and add a doc line.
+      - name: Probe /health on api.raetia.swiss
         id: probe
         run: |
           set -euo pipefail
-          STATUS=$(curl -s -o /tmp/readyz.body -w "%{http_code}" \
+          STATUS=$(curl -s -o /tmp/health.body -w "%{http_code}" \
                       --max-time 10 \
-                      https://api.raetia.swiss/readyz || echo "000")
+                      https://api.raetia.swiss/health || echo "000")
           echo "status=$STATUS" >> "$GITHUB_OUTPUT"
           if [ "$STATUS" = "200" ]; then
-            echo "ok — api.raetia.swiss/readyz returned 200"
+            echo "ok — api.raetia.swiss/health returned 200"
             exit 0
           fi
           # Non-200 falls through to the alert-path steps below. Keep
           # the body for the alert message; cap at 400 chars so a
           # verbose error page doesn't blow up the kChat payload.
-          BODY=$(head -c 400 /tmp/readyz.body || echo "")
+          BODY=$(head -c 400 /tmp/health.body || echo "")
           {
             echo "body<<EOF_BODY"
             echo "$BODY"
             echo "EOF_BODY"
           } >> "$GITHUB_OUTPUT"
-          echo "::warning::readyz returned $STATUS, escalating to SSH classification"
+          echo "::warning::health returned $STATUS, escalating to SSH classification"
 
       # Step 2 — classify by asking OpenBao itself. Runs only when the
       # probe already said something is wrong.
@@ -87,7 +95,13 @@ jobs:
           username: ${{ secrets.DEPLOY_SSH_USER }}
           key:      ${{ secrets.DEPLOY_SSH_KEY }}
           port:     22
-          script_stop: true
+          # script_stop MUST stay false: when true, appleboy injects
+          # "DRONE_SSH_PREV_COMMAND_EXIT_CODE=$?; if [...]; then exit; fi;"
+          # after every newline in the script, including inside case/esac
+          # and if/then blocks. That turns our classify logic into a
+          # syntax error. We handle our own errors below with explicit
+          # || true and set -u, so we don't need the per-line fail-fast.
+          script_stop: false
           # bao status exits 0 if unsealed, 2 if sealed, 1 on error;
           # the three shell branches below map to the three kChat
           # messages we want.
@@ -99,11 +113,13 @@ jobs:
             fi
             OUT=$(docker exec raetia-openbao-1 bao status 2>&1 || true)
             CODE=$(docker exec raetia-openbao-1 sh -c 'bao status >/dev/null 2>&1; echo $?' || echo 1)
-            case "$CODE" in
-              0)  echo "classification=unsealed-but-readyz-red" ;;
-              2)  echo "classification=sealed" ;;
-              *)  echo "classification=bao-status-failed" ;;
-            esac
+            if [ "$CODE" = "0" ]; then
+              echo "classification=unsealed-but-health-red"
+            elif [ "$CODE" = "2" ]; then
+              echo "classification=sealed"
+            else
+              echo "classification=bao-status-failed"
+            fi
             echo "----- bao status output -----"
             echo "$OUT"
 
@@ -129,7 +145,7 @@ jobs:
               TITLE=":rotating_light: **OpenBao SEALED** on api.raetia.swiss"
               NEXT="On VPS: \`docker exec -it raetia-openbao-1 sh /openbao/scripts/openbao-unseal.sh\` and paste 3 of 5 Shamir keys from 1Password."
               ;;
-            unsealed-but-readyz-red)
+            unsealed-but-health-red)
               TITLE=":warning: **Service red** but OpenBao is **unsealed** on api.raetia.swiss"
               NEXT="OpenBao is fine; look elsewhere. Check docker logs raetia-service-1 and raetia-caddy-1."
               ;;
@@ -142,7 +158,7 @@ jobs:
               NEXT="SSH to VPS and investigate; openbao container is present but not answering."
               ;;
             *)
-              TITLE=":warning: **readyz non-200** on api.raetia.swiss (classification skipped)"
+              TITLE=":warning: **health non-200** on api.raetia.swiss (classification skipped)"
               NEXT="Classification step did not run; re-check manually."
               ;;
           esac
@@ -159,10 +175,10 @@ jobs:
               username:   "raetia-ops",
               icon_emoji: ":lock:",
               text: ($title + "\n\n" +
-                     "- /readyz status: `" + $status + "`\n" +
+                     "- /health status: `" + $status + "`\n" +
                      "- OpenBao classification: `" + $class + "`\n" +
                      ( if ($body|length) > 0
-                         then "- /readyz body (truncated):\n```\n" + $body + "\n```\n"
+                         then "- /health body (truncated):\n```\n" + $body + "\n```\n"
                          else "" end ) +
                      "\n**Next step:** " + $next + "\n\n" +
                      "[workflow run](" + $run + ")")
@@ -175,10 +191,10 @@ jobs:
       # Step 4 — fail the job so GitHub also emails the repo owner
       # (developer@chayus.com). Belt-and-braces alongside kChat so a
       # missed phone notification is still caught over email. Only
-      # genuine alert states exit non-zero; a happy /readyz=200 run
+      # genuine alert states exit non-zero; a happy /health=200 run
       # exits 0 above and this step is skipped.
       - name: Exit non-zero so GitHub emails on scheduled-workflow failure
         if: steps.probe.outputs.status != '200'
         run: |
-          echo "::error::readyz non-200 on api.raetia.swiss (classification=${{ steps.classify.outputs.classification || 'ssh-skipped' }}); kChat alert posted; failing the job so GitHub emails the repo owner."
+          echo "::error::health non-200 on api.raetia.swiss (classification=${{ steps.classify.outputs.classification || 'ssh-skipped' }}); kChat alert posted; failing the job so GitHub emails the repo owner."
           exit 1
