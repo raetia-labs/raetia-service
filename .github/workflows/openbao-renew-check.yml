@@ -1,4 +1,4 @@
-# Openbao-renew-check — Phase B·O task #11
+# Openbao-renew-check — Phase B·O task #11 (+ #20 container-restart correlator)
 #
 # The service renews its OpenBao token every 6 hours via the background
 # loop added in fix(openbao): auto-renew service token every 6h. A
@@ -14,6 +14,16 @@
 # The "last 24h" window is wide enough that a single missed cadence
 # surfaces across multiple check runs before the token actually dies at
 # the 72h mark, giving an operator ~48h of lead time.
+#
+# Task #20 refinement: after a deploy, `docker compose up -d service`
+# replaces the raetia-service container. The new container's log
+# buffer keeps a short tail of the OLD container's log lines. If
+# "openbao token renewal FAILED" appears in that tail, this check
+# would false-alarm even though the current container is healthy
+# (observed 2026-12-29 after merging PR #56). To filter: read the
+# current container's StartedAt timestamp and only count FAILED lines
+# whose own ISO timestamp is after that. Pre-restart FAILED lines are
+# logged for context but do not fail the job.
 
 name: openbao-renew-check
 
@@ -41,19 +51,43 @@ jobs:
           username: ${{ secrets.DEPLOY_SSH_USER }}
           key:      ${{ secrets.DEPLOY_SSH_KEY }}
           port:     22
-          script_stop: true
+          # script_stop MUST stay false — appleboy/ssh-action@v1.0.3
+          # with script_stop: true injects a per-line exit-code check
+          # that breaks multi-line if/then blocks (hit in the seal-watch
+          # workflow, PR #56). set -euo pipefail inside the script gives
+          # us equivalent safety without that landmine.
+          script_stop: false
           script: |
             set -euo pipefail
+
+            # Current container's start time — anything in the log
+            # buffer with a timestamp strictly before this belongs to
+            # a previous container generation and is stale.
+            STARTED=$(docker inspect --format '{{.State.StartedAt}}' raetia-service-1)
+            echo "current container StartedAt: $STARTED"
+
             # 24h window covers 4 renewal cycles plus headroom. docker
             # logs supports --since which is cheaper than piping the
             # whole log.
-            HITS=$(docker logs --since 24h raetia-service-1 2>&1 \
+            # Each log line starts with an ISO 8601 UTC timestamp like
+            # 2026-12-29T22:51:42.794055Z. awk column 1 is that token;
+            # lexicographic comparison works correctly on ISO 8601.
+            ALL_FAILS=$(docker logs --since 24h raetia-service-1 2>&1 \
               | grep -F "openbao token renewal FAILED" || true)
 
-            if [ -n "$HITS" ]; then
-              echo "::error::openbao token renewal FAILED in last 24h"
+            POST=$(printf '%s\n' "$ALL_FAILS" \
+              | awk -v s="$STARTED" 'NF && $1 >= s')
+            PRE_COUNT=$(printf '%s\n' "$ALL_FAILS" \
+              | awk -v s="$STARTED" 'NF && $1 < s' | wc -l | tr -d ' ')
+
+            if [ "$PRE_COUNT" -gt 0 ]; then
+              echo "note: $PRE_COUNT FAILED line(s) in the buffer predate the current container StartedAt — ignoring as stale (previous container generation)."
+            fi
+
+            if [ -n "$POST" ]; then
+              echo "::error::openbao token renewal FAILED in last 24h (current container)"
               echo "----- offending log lines -----"
-              echo "$HITS"
+              echo "$POST"
               echo "-------------------------------"
               echo
               echo "Action: see docs/DEPLOY.md §3 'Rotate the service's"
@@ -65,7 +99,10 @@ jobs:
             fi
 
             # Also surface a positive signal so the log is readable
-            # on manual (workflow_dispatch) runs.
+            # on manual (workflow_dispatch) runs. Count renewed lines
+            # from the current container only to match the failure
+            # scoping above.
             SUCCESSES=$(docker logs --since 24h raetia-service-1 2>&1 \
-              | grep -F "openbao token renewed" | wc -l)
-            echo "ok — $SUCCESSES successful renewals in last 24h, 0 failures"
+              | grep -F "openbao token renewed" \
+              | awk -v s="$STARTED" 'NF && $1 >= s' | wc -l | tr -d ' ')
+            echo "ok — $SUCCESSES successful renewals in current container, 0 failures"
