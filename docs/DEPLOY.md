@@ -592,9 +592,9 @@ gh workflow run smoke-live.yml --repo raetia-labs/raetia-service
 
 `.github/workflows/openbao-seal-watch.yml` runs every 5 minutes and:
 
-1. Curls `https://api.raetia.swiss/readyz`. If 200, exits 0.
+1. Curls `https://api.raetia.swiss/health`. If 200, exits 0.
 2. On non-200, SSHes to the VPS and runs `bao status` to classify
-   the failure (`sealed`, `unsealed-but-readyz-red`,
+   the failure (`sealed`, `unsealed-but-health-red`,
    `container-missing`, `bao-status-failed`).
 3. POSTs a classification-specific message to a kChat incoming
    webhook (channel `#raetia-ops-alerts` on Chayus Holdings GmbH's
@@ -667,7 +667,7 @@ Channel → Notification preferences.
 **Testing the alert path without an actual seal.** Run the workflow
 by hand: Actions → `openbao-seal-watch` → **Run workflow**. On a
 healthy service the run exits at step 1 with
-`ok — api.raetia.swiss/readyz returned 200` and does **not** ping
+`ok — api.raetia.swiss/health returned 200` and does **not** ping
 kChat. To exercise the alert path, point the workflow at a bogus
 URL for one run, or stop the openbao container briefly on the VPS
 (`docker stop raetia-openbao-1` → wait one cron cycle → restart +
