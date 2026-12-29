@@ -87,7 +87,13 @@ jobs:
           username: ${{ secrets.DEPLOY_SSH_USER }}
           key:      ${{ secrets.DEPLOY_SSH_KEY }}
           port:     22
-          script_stop: true
+          # script_stop MUST stay false: when true, appleboy injects
+          # "DRONE_SSH_PREV_COMMAND_EXIT_CODE=$?; if [...]; then exit; fi;"
+          # after every newline in the script, including inside case/esac
+          # and if/then blocks. That turns our classify logic into a
+          # syntax error. We handle our own errors below with explicit
+          # || true and set -u, so we don't need the per-line fail-fast.
+          script_stop: false
           # bao status exits 0 if unsealed, 2 if sealed, 1 on error;
           # the three shell branches below map to the three kChat
           # messages we want.
@@ -99,11 +105,13 @@ jobs:
             fi
             OUT=$(docker exec raetia-openbao-1 bao status 2>&1 || true)
             CODE=$(docker exec raetia-openbao-1 sh -c 'bao status >/dev/null 2>&1; echo $?' || echo 1)
-            case "$CODE" in
-              0)  echo "classification=unsealed-but-readyz-red" ;;
-              2)  echo "classification=sealed" ;;
-              *)  echo "classification=bao-status-failed" ;;
-            esac
+            if [ "$CODE" = "0" ]; then
+              echo "classification=unsealed-but-readyz-red"
+            elif [ "$CODE" = "2" ]; then
+              echo "classification=sealed"
+            else
+              echo "classification=bao-status-failed"
+            fi
             echo "----- bao status output -----"
             echo "$OUT"
 
