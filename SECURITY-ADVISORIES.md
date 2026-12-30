@@ -122,6 +122,33 @@ or chrono publishes a fixed/maintained release.
 
 ---
 
+## RUSTSEC-2024-0370 — proc-macro-error 1.0.4
+
+**What:** unmaintained warning. The crate has been unmaintained since
+2024 and the author has not published a successor. No CVE is attached;
+this is a maintenance signal, not an active vulnerability.
+
+**How we pull it:** transitive, through `utoipa 4`'s derive-macro
+infrastructure. Phase C·P1 added `utoipa` to the dependency graph so
+the service can publish an OpenAPI 3.1 document at `/openapi.json`.
+`utoipa-swagger-ui` is deliberately NOT a dependency (it bundles a
+vulnerable `zip` crate at build time); we serve a hand-written
+`/docs` page instead.
+
+**Why it is acceptable here:** `proc-macro-error` runs only at compile
+time inside the `utoipa` derive macros. It does not reach any code
+path executed by the running service. The unmaintained status
+reflects that the Rust proc-macro ecosystem has largely migrated to
+`proc-macro-error2` and newer `syn::Error`-based patterns; the
+underlying macro behaviour is stable.
+
+**Re-evaluate when:** `utoipa` cuts a release that drops the
+`proc-macro-error` dependency in favour of `proc-macro-error2` or a
+`syn::Error`-only path. Upstream tracking issue:
+<https://github.com/juhaku/utoipa/issues>.
+
+---
+
 ## How to add or remove an entry
 
 1. Run `cargo audit` locally and capture the advisory id.

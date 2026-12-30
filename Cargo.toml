@@ -61,10 +61,14 @@ const-oid = { version = "0.9", features = ["db"] }
 spki = "0.7"
 der   = { version = "0.7", features = ["std", "pem"] }
 
-# --- Phase C·P1: OpenAPI / Swagger UI ---
-# utoipa generates an OpenAPI 3.1 spec from derive macros on request/
-# response structs and `#[utoipa::path(...)]` on handlers. The spec is
-# served at /openapi.json and Swagger UI at /docs via the axum
-# integration in utoipa-swagger-ui.
+# --- Phase C·P1: OpenAPI (Swagger UI served without a bundler crate) ---
+# utoipa generates the OpenAPI 3.1 spec from derive macros on request/
+# response structs and `#[utoipa::path(...)]` on handlers. We serve the
+# spec at /openapi.json and a hand-written 15-line HTML page at /docs
+# that loads swagger-ui-dist from cdn.jsdelivr.net. This avoids the
+# utoipa-swagger-ui crate, which bundles swagger-ui as a zip at build
+# time and transitively pulls in the `zip` crate (7 CVEs as of
+# 2026-10 — RUSTSEC-2025-0168, 2026-0545, 2026-0548, 2026-0367,
+# 2026-0368, 2026-0429, 2026-0369). The CDN-loaded approach uses
+# swagger-ui by reference; no `zip` dep.
 utoipa = { version = "4", features = ["axum_extras", "uuid", "chrono"] }
-utoipa-swagger-ui = { version = "7", features = ["axum"] }

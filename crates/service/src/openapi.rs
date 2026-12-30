@@ -18,6 +18,7 @@
 //! compile them in. Keeping them out of the OpenAPI document matches
 //! that intent.
 
+use axum::response::{Html, Json};
 use utoipa::OpenApi;
 
 use crate::routes::{health, verify_signature};
@@ -65,3 +66,46 @@ are feature-gated for the demo site and are deliberately omitted.",
     )
 )]
 pub struct ApiDoc;
+
+/// JSON handler for `GET /openapi.json`. Returns the Raetia OpenAPI
+/// 3.1 document. The body is generated once per call via the derive
+/// macro's `openapi()` method; it is small enough (<50 KB) that
+/// in-memory serialisation is cheaper than caching.
+pub async fn openapi_json() -> Json<utoipa::openapi::OpenApi> {
+    Json(ApiDoc::openapi())
+}
+
+/// HTML handler for `GET /docs`. Serves a hand-written 15-line page
+/// that loads swagger-ui from the public cdn.jsdelivr.net, pointed at
+/// our `/openapi.json`. This replaces the `utoipa-swagger-ui` crate,
+/// which bundles swagger-ui as a build-time `.zip` and transitively
+/// pulled in the `zip` crate with 7 CVEs. We get the same UX with
+/// zero extra dependencies.
+pub async fn docs() -> Html<&'static str> {
+    Html(DOCS_HTML)
+}
+
+const DOCS_HTML: &str = r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Raetia API — Swagger UI</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui.css">
+  <style>body { margin: 0; } #swagger-ui { min-height: 100vh; }</style>
+</head>
+<body>
+  <div id="swagger-ui"></div>
+  <script src="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui-bundle.js" crossorigin></script>
+  <script>
+    window.addEventListener('load', function () {
+      window.ui = SwaggerUIBundle({
+        url: '/openapi.json',
+        dom_id: '#swagger-ui',
+        deepLinking: true,
+        layout: 'BaseLayout'
+      });
+    });
+  </script>
+</body>
+</html>"#;

@@ -69,4 +69,3 @@ const-oid = { workspace = true }
 spki = { workspace = true }
 der = { workspace = true }
 utoipa = { workspace = true }
-utoipa-swagger-ui = { workspace = true }
