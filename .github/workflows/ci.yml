@@ -701,7 +701,7 @@ jobs:
         working-directory: demo-ui-smoke
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -719,7 +719,7 @@ jobs:
         run: npx playwright test --reporter=list
       - name: upload playwright report on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: playwright-report
           path: demo-ui-smoke/playwright-report
