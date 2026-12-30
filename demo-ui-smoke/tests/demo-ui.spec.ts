@@ -137,6 +137,37 @@ test.describe.configure({ mode: "parallel" });
 // add an init script here to clear storage on every navigation, but that
 // broke the toggle-persistence-across-reload assertion below — the init
 // script wiped the flag we'd just set. Trust Playwright's isolation.
+//
+// Phase C·P2: each context's empty localStorage means the first page
+// load generates a fresh raetia-demo-user UUID and provisions a new
+// sandbox tenant on the service side. Tests run in parallel against
+// production demo.raetia.swiss and do not collide because each worker's
+// sandbox is keyed by its own UUID.
+
+// Phase C·P2 — public-sandbox notice banner.
+// Catches the class of regression where the demo goes back to being
+// public but the user-facing explanation of the caps goes missing.
+test.describe("demo UI — public-sandbox notice (Phase C·P2)", () => {
+  test("banner is present, shows a sandbox id and both caps", async ({
+    page,
+  }) => {
+    await page.goto("/");
+    const notice = page.locator(".sandbox-notice");
+    await expect(notice).toBeVisible();
+    await expect(notice).toContainText(/Public sandbox/i);
+    await expect(notice).toContainText(/20 keys/);
+    await expect(notice).toContainText(/200 signs/);
+
+    // The id chip gets populated as soon as the script runs.
+    const idChip = page.locator("#sandbox-notice-id");
+    await expect(idChip).not.toHaveText("—", { timeout: 10_000 });
+    const chipText = (await idChip.textContent()) ?? "";
+    expect(chipText.length).toBeGreaterThanOrEqual(4);
+
+    // The in-banner reset button is wired.
+    await expect(page.locator("#sandbox-notice-reset")).toBeVisible();
+  });
+});
 
 test.describe("demo UI — top-bar NGSI-LD toggle (Track N·N2b)", () => {
   test("renders once the sandbox is up and persists across reloads", async ({
