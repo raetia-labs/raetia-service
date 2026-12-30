@@ -89,7 +89,7 @@ jobs:
       - name: Classify via bao status on VPS
         id: classify
         if: steps.probe.outputs.status != '200'
-        uses: appleboy/ssh-action@v1.0.3
+        uses: appleboy/ssh-action@v1.2.5
         with:
           host:     ${{ secrets.DEPLOY_SSH_HOST }}
           username: ${{ secrets.DEPLOY_SSH_USER }}
