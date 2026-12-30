@@ -113,6 +113,12 @@ pub enum SignError {
     NgsiLdNeedsJson,
     #[error("JCS canonicalisation of payload_json failed: {0}")]
     JcsFailed(String),
+    #[error(
+        "sandbox key {key_id} has reached the per-key sign cap ({cap}). \
+         Call POST /v1/demo/sandbox/reset to clear it, or use a different \
+         key under the same sandbox tenant."
+    )]
+    SandboxSignCapExceeded { key_id: Uuid, cap: i64 },
     #[error("openbao error: {0}")]
     OpenBao(#[from] OpenBaoError),
     #[error("database error")]
@@ -128,6 +134,9 @@ impl axum::response::IntoResponse for SignError {
             | SignError::PayloadAmbiguous
             | SignError::NgsiLdNeedsJson
             | SignError::JcsFailed(_) => (StatusCode::BAD_REQUEST, self.to_string()),
+            SignError::SandboxSignCapExceeded { .. } => {
+                (StatusCode::TOO_MANY_REQUESTS, self.to_string())
+            }
             SignError::OpenBao(e) => {
                 tracing::error!(error = ?e, "openbao sign error");
                 (StatusCode::BAD_GATEWAY, "openbao error".into())
@@ -175,20 +184,48 @@ pub async fn create(
 ) -> Result<(StatusCode, Json<SignResponse>), SignError> {
     // Look up the key (+ tenant + lei/plei/legal_name for the authority
     // field and the NGSI-LD envelope's raetiaSignature value).
+    // Also pick up t.is_sandbox so we can enforce the per-key sign cap
+    // on sandbox tenants (Phase C·P1).
     #[allow(clippy::type_complexity)]
-    let row: Option<(Uuid, Uuid, String, Option<String>, Option<String>, String)> =
-        sqlx::query_as(
-            "SELECT k.key_id, k.tenant_id, k.openbao_ref, t.v_lei, t.p_lei, t.legal_name
+    let row: Option<(
+        Uuid,
+        Uuid,
+        String,
+        Option<String>,
+        Option<String>,
+        String,
+        bool,
+    )> = sqlx::query_as(
+        "SELECT k.key_id, k.tenant_id, k.openbao_ref, t.v_lei, t.p_lei, t.legal_name, t.is_sandbox
              FROM keys k
              JOIN tenants t ON t.tenant_id = k.tenant_id
              WHERE k.key_id = $1 AND k.status = 'active'",
-        )
-        .bind(req.key_id)
-        .fetch_optional(&state.db)
-        .await?;
+    )
+    .bind(req.key_id)
+    .fetch_optional(&state.db)
+    .await?;
 
-    let (key_id, tenant_id, openbao_ref, v_lei, p_lei, legal_name) =
+    let (key_id, tenant_id, openbao_ref, v_lei, p_lei, legal_name, is_sandbox) =
         row.ok_or(SignError::KeyNotFound(req.key_id))?;
+
+    // Sandbox cap: count prior sign events for this key and refuse if
+    // the cap is already reached. Real tenants bypass the check.
+    if is_sandbox {
+        let cap = state.config.sandbox_max_signs_per_key;
+        let (existing,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM events WHERE action = 'sign' AND object = $1",
+        )
+        .bind(format!("key:{key_id}"))
+        .fetch_one(&state.db)
+        .await?;
+        if existing >= cap {
+            tracing::info!(
+                %tenant_id, %key_id, existing, cap,
+                "sandbox signs-per-key cap hit — returning 429"
+            );
+            return Err(SignError::SandboxSignCapExceeded { key_id, cap });
+        }
+    }
 
     // Resolve the payload bytes. Exactly one of payload_b64 / payload_json
     // is required; the chosen input mode also decides what we can offer in
