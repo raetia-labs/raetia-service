@@ -27,7 +27,11 @@ use crate::routes::{health, verify_signature};
 #[openapi(
     info(
         title = "Raetia Service API",
-        version = env!("CARGO_PKG_VERSION"),
+        // utoipa 4's derive macro requires a literal here, not an
+        // env!() expansion (the attribute is parsed before Cargo
+        // substitutes the version). Keep this in step with the
+        // workspace.package.version in the root Cargo.toml.
+        version = "0.1.0",
         description = "\
 GLEIF-LEI-anchored signing fabric for verifiable trade data.
 
