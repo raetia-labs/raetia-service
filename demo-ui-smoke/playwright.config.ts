@@ -1,10 +1,12 @@
 // Playwright config for the demo-ui-smoke suite (Track N·N2d).
 //
-// The suite hits the live demo.raetia.swiss, which is HTTP basic_auth
-// gated. Credentials come from env vars (DEMO_BASIC_AUTH_USER /
-// DEMO_BASIC_AUTH_PASS) — the same secrets the HTTP-level demo-smoke
-// uses. Running outside CI? Export them locally first; the suite
-// refuses to run with them unset.
+// Phase C·P2 (2026-12-30): demo.raetia.swiss is now PUBLIC. basic_auth
+// has been dropped. Playwright no longer needs DEMO_BASIC_AUTH_USER /
+// DEMO_BASIC_AUTH_PASS to reach the site. Each test still gets a fresh
+// BrowserContext (Playwright's default), which means a fresh
+// localStorage — so each test's first page load triggers a new
+// X-Demo-User UUID and each test is isolated in its own sandbox
+// tenant on the service side.
 //
 // Chromium only on purpose: we're smoke-testing the demo app's own
 // JS, not browser compatibility. Firefox/Webkit matrix would triple
@@ -12,18 +14,12 @@
 
 import { defineConfig, devices } from "@playwright/test";
 
-const user = process.env.DEMO_BASIC_AUTH_USER;
-const pass = process.env.DEMO_BASIC_AUTH_PASS;
-if (!user || !pass) {
-  throw new Error(
-    "demo-ui-smoke: DEMO_BASIC_AUTH_USER and DEMO_BASIC_AUTH_PASS must be set."
-  );
-}
-
 export default defineConfig({
   testDir: "./tests",
   // Everything runs against production demo.raetia.swiss — no local
-  // state to race on, so parallelise freely.
+  // state to race on, so parallelise freely. Each Playwright worker
+  // gets its own BrowserContext, which gives it its own localStorage
+  // and therefore its own X-Demo-User UUID → its own sandbox tenant.
   fullyParallel: true,
   // In CI, fail the run if any .only() got left in by accident.
   forbidOnly: !!process.env.CI,
@@ -41,9 +37,7 @@ export default defineConfig({
   ],
   use: {
     baseURL: process.env.DEMO_URL ?? "https://demo.raetia.swiss",
-    // Basic auth is fed to every navigation. Playwright handles the
-    // 401 challenge transparently so our tests can start on `/`.
-    httpCredentials: { username: user, password: pass },
+    // No httpCredentials — demo.raetia.swiss is public since Phase C·P2.
     // Tracing + screenshots + videos on failure only — these inflate
     // artefact size but are invaluable when a flake sneaks in.
     trace: "retain-on-failure",
