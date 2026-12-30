@@ -13,6 +13,7 @@ mod auth;
 mod config;
 mod error;
 mod identity;
+mod openapi;
 mod openbao;
 mod pki;
 mod routes;
@@ -25,6 +26,8 @@ use std::time::Duration;
 use tower_http::{limit::RequestBodyLimitLayer, timeout::TimeoutLayer, trace::TraceLayer};
 use tracing::info;
 use tracing_subscriber::EnvFilter;
+
+use utoipa::OpenApi;
 
 use crate::identity::gleif::GleifClient;
 use crate::identity::opencorporates::OpenCorporatesClient;
@@ -149,6 +152,13 @@ async fn main() -> anyhow::Result<()> {
     backfill_legal_names(&state).await;
     backfill_tenant_certs(&state).await;
 
+    // OpenAPI / Swagger UI (Phase C·P1). Mounted BEFORE the auth
+    // middleware and body-limit layers so the spec + UI are always
+    // public and small payloads from /docs/* can be fetched. These
+    // routes are deliberately not included in auth gating.
+    let openapi_router = utoipa_swagger_ui::SwaggerUi::new("/docs")
+        .url("/openapi.json", openapi::ApiDoc::openapi());
+
     let app = Router::new()
         .merge(routes::router(state.clone()))
         // Auth: require X-Raetia-Key on all mutating methods.
@@ -156,6 +166,9 @@ async fn main() -> anyhow::Result<()> {
             state.clone(),
             auth::require_write_key,
         ))
+        // Public, unauthenticated OpenAPI + Swagger UI. Merged AFTER
+        // the auth layer so these routes don't get the middleware.
+        .merge(openapi_router)
         // Safety defaults: body size and per-request timeout.
         // `with_status_code` lets us return a standards-compliant 504 on
         // server-side timeout (rather than the default 408, which is for

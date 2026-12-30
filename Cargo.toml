@@ -60,3 +60,11 @@ x509-cert = { version = "0.2", features = ["std", "pem", "builder"] }
 const-oid = { version = "0.9", features = ["db"] }
 spki = "0.7"
 der   = { version = "0.7", features = ["std", "pem"] }
+
+# --- Phase C·P1: OpenAPI / Swagger UI ---
+# utoipa generates an OpenAPI 3.1 spec from derive macros on request/
+# response structs and `#[utoipa::path(...)]` on handlers. The spec is
+# served at /openapi.json and Swagger UI at /docs via the axum
+# integration in utoipa-swagger-ui.
+utoipa = { version = "4", features = ["axum_extras", "uuid", "chrono"] }
+utoipa-swagger-ui = { version = "7", features = ["axum"] }

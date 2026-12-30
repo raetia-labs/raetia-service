@@ -630,4 +630,33 @@ else
   echo "skipped — $SMOKE_BROKER_URL unreachable (set SMOKE_BROKER_URL or ship broker first)"
 fi
 
+# --- 15. OpenAPI spec + Swagger UI (Phase C·P1) -----------------------
+step "15. OpenAPI spec + Swagger UI served"
+OPENAPI_STATUS=$(curl -s -o /tmp/openapi.json -w '%{http_code}' --max-time 10 "$API/openapi.json")
+if [ "$OPENAPI_STATUS" != "200" ]; then
+  echo "ERROR: GET /openapi.json returned $OPENAPI_STATUS (want 200)"
+  head -c 200 /tmp/openapi.json; echo
+  exit 1
+fi
+# The spec must be valid JSON and must include at least the two
+# handlers we wired to the scaffold (health + verify-signature).
+jq -e '.openapi | startswith("3.")' /tmp/openapi.json >/dev/null \
+  || { echo "ERROR: /openapi.json is not an OpenAPI 3.x document"; head -c 400 /tmp/openapi.json; exit 1; }
+jq -e '.paths["/health"].get' /tmp/openapi.json >/dev/null \
+  || { echo "ERROR: /openapi.json missing paths./health.get"; exit 1; }
+jq -e '.paths["/v1/verify-signature"].post' /tmp/openapi.json >/dev/null \
+  || { echo "ERROR: /openapi.json missing paths./v1/verify-signature.post"; exit 1; }
+echo "ok — OpenAPI 3.x document served with /health + /v1/verify-signature"
+
+DOCS_STATUS=$(curl -s -o /tmp/docs.html -w '%{http_code}' --max-time 10 "$API/docs/")
+if [ "$DOCS_STATUS" != "200" ]; then
+  echo "ERROR: GET /docs/ returned $DOCS_STATUS (want 200)"
+  head -c 200 /tmp/docs.html; echo
+  exit 1
+fi
+grep -q "swagger-ui" /tmp/docs.html \
+  || { echo "ERROR: /docs/ body does not look like Swagger UI (no 'swagger-ui' token found)"; exit 1; }
+echo "ok — Swagger UI reachable at $API/docs/"
+rm -f /tmp/openapi.json /tmp/docs.html
+
 printf '\n✓ smoke passed\n'

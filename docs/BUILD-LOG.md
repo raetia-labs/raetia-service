@@ -2212,4 +2212,92 @@ can't silently miss this credential.
 
 ---
 
+## 2026-12-30 (evening) — Phase C·P1: sandbox caps + OpenAPI scaffold
+
+Pre-work for opening `demo.raetia.swiss` to the public (Phase C·P2).
+Two independent service-side changes shipped on the one branch
+`feat/sandbox-caps-and-openapi-scaffold`.
+
+### Sandbox caps
+
+Two env-configurable caps added to `Config`:
+
+- `SANDBOX_MAX_KEYS` (default 20)
+- `SANDBOX_MAX_SIGNS_PER_KEY` (default 200)
+
+Enforcement sits in the two hottest demo paths:
+
+- `POST /v1/keys` — after the tenant-exists check, read
+  `tenants.is_sandbox` on the same row. If sandbox, count current keys
+  for the tenant; if `>= SANDBOX_MAX_KEYS`, return HTTP 429 with
+  `KeyError::SandboxKeyCapExceeded`. The message is explicit that
+  `POST /v1/demo/sandbox/reset` does NOT lift this cap (reset clears
+  events only).
+- `POST /v1/sign` — extended the existing key+tenant lookup to also
+  pull `t.is_sandbox`. If sandbox, count events for this `key_id`; if
+  `>= SANDBOX_MAX_SIGNS_PER_KEY`, return HTTP 429 with
+  `SignError::SandboxSignCapExceeded`. This cap IS reset by
+  `/v1/demo/sandbox/reset`.
+
+Real (non-sandbox) tenants bypass both checks entirely. Chose
+per-request `COUNT(*)` over a running counter because both endpoints
+already touch the DB and one extra indexed count is cheaper than a
+counter column + migration + concurrency reconciliation.
+
+### OpenAPI 3.1 + Swagger UI scaffold
+
+Added `utoipa 4` and `utoipa-swagger-ui 7` (with `axum` feature) to the
+workspace. New `src/openapi.rs` module defines the aggregate `ApiDoc`.
+Two routes mounted outside the auth layer, before the body-limit + timeout
+layers:
+
+- `GET /openapi.json` — raw OpenAPI 3.1 document
+- `GET /docs` — Swagger UI (click-to-try)
+
+Only two handlers annotated this round:
+
+- `health::health`
+- `verify_signature::verify`
+
+Each annotated with `#[utoipa::path(...)]`. `VerifyRequest`,
+`VerifyResponse`, and `TenantAuthority` got `#[derive(ToSchema)]`. The
+remaining public handlers (`tenants`, `keys`, `sign`, `events`,
+`verify`, `verify-cert-chain`, `well_known`, `ngsi-ld` contexts) will
+be annotated in follow-up PRs on this branch's successors — the
+annotations are additive, no structural refactor needed. The demo
+endpoints under `/v1/demo/*` are deliberately out of scope — they are
+feature-gated for demo-site use only.
+
+### Smoke-test extension
+
+New step 15 in `scripts/smoke.sh` probes:
+
+1. `GET /openapi.json` returns 200 with a valid OpenAPI 3.x document
+   that contains `paths./health.get` and
+   `paths./v1/verify-signature.post`.
+2. `GET /docs/` returns 200 with a body containing the string
+   `swagger-ui` (the Swagger UI landing HTML).
+
+Both probes gate on the smoke-test runner, so any future refactor that
+accidentally un-mounts the docs routes fails CI.
+
+### What this does NOT ship
+
+- Per-IP rate limits at Caddy — landing in Phase C·P2 together with the
+  basic_auth drop
+- `/sandbox/reset` deleting keys alongside events — kept as a future
+  UX refinement
+- Annotations for the other 8 public handlers — follow-up PRs
+
+### Follow-ups filed
+
+- Phase C·P2 — drop basic_auth from `demo.raetia.swiss`, add Caddy
+  per-IP rate limits, generate anonymous session UUIDs client-side so
+  each browser gets its own sandbox tenant.
+- Phase C·P3 — rewrite the raetia.swiss marketing site to link to
+  `demo.raetia.swiss`, `broker.raetia.swiss`, the five open SDM PRs,
+  the Swagger UI at `/docs`, and mention the ISTTP alignment arc.
+
+---
+
 End of log.
