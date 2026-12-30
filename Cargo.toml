@@ -58,7 +58,7 @@ x509-parser = "0.16"
 # magic literals.
 x509-cert = { version = "0.2", features = ["std", "pem", "builder"] }
 const-oid = { version = "0.9", features = ["db"] }
-spki = "0.7"
+spki = "0.8"
 der   = { version = "0.7", features = ["std", "pem"] }
 
 # --- Phase C·P1: OpenAPI (Swagger UI served without a bundler crate) ---
