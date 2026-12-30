@@ -156,6 +156,14 @@ Edit `.env` and set:
   `POSTGRES_PASSWORD`.
 - `OPENCORPORATES_API_KEY` — left blank for the demo (GLEIF-only).
 - `SERVICE_IMAGE=ghcr.io/raetia-labs/raetia-service:latest`.
+- `SANDBOX_MAX_KEYS` (optional, default `20`) — per-sandbox cap on how
+  many keys a demo-site visitor can mint before `POST /v1/keys` starts
+  returning HTTP 429. Real tenants bypass. Added in Phase C·P1 as
+  back-pressure for when `demo.raetia.swiss` goes public.
+- `SANDBOX_MAX_SIGNS_PER_KEY` (optional, default `200`) — per-sandbox-key
+  cap on how many sign events the visitor can append before
+  `POST /v1/sign` returns HTTP 429. Clearable with
+  `POST /v1/demo/sandbox/reset`. Real tenants bypass.
 
 ### Step 4 · Bring up Postgres, OpenBao, and Caddy
 
@@ -873,6 +881,28 @@ docker inspect $(docker compose -f compose/docker-compose.yml --env-file .env ps
 ```
 
 ---
+
+### API documentation (OpenAPI + Swagger UI) — Phase C·P1
+
+The service publishes its API shape via OpenAPI 3.1 at:
+
+- `https://api.raetia.swiss/openapi.json` — raw spec, machine-readable
+- `https://api.raetia.swiss/docs` — Swagger UI, human-readable, click-to-try
+
+Both routes are public and sit outside the `X-Raetia-Key` auth layer.
+The marketing site `raetia.swiss` and any onboarding kit should link to
+`/docs`. Reviewers at FIWARE Smart Data Models or the Verifiable.Trade
+Foundation can read the spec without a Raetia account.
+
+The published document is a **scaffold** and does not yet cover every
+public route. Health and verify-signature are annotated first because
+those are the two routes a third-party verifier hits. The remaining
+public endpoints (tenants, keys, sign, events, verify, verify-cert-chain,
+well-known, ngsi-ld contexts) are being annotated incrementally in
+follow-up PRs; each follow-up adds a `#[utoipa::path(...)]` to the
+handler and `ToSchema` derives on its request/response structs. The
+demo endpoints under `/v1/demo/*` are feature-gated and deliberately
+excluded from the public document.
 
 ## 5. Where things live (quick reference)
 

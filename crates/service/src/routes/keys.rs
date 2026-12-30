@@ -68,6 +68,13 @@ pub enum KeyError {
     TenantNotFound(Uuid),
     #[error("key {0} not found")]
     KeyNotFound(Uuid),
+    #[error(
+        "sandbox tenant {tenant_id} has reached the per-sandbox key cap ({cap}). \
+         Reuse an existing key under this tenant to continue signing, or create \
+         a real tenant via POST /v1/tenants. Note: POST /v1/demo/sandbox/reset \
+         clears signing events but keeps the keys, so it does not lift this cap."
+    )]
+    SandboxKeyCapExceeded { tenant_id: Uuid, cap: i64 },
     #[error("openbao error: {0}")]
     OpenBao(#[from] OpenBaoError),
     #[error("database error")]
@@ -80,6 +87,9 @@ impl axum::response::IntoResponse for KeyError {
             KeyError::UnsupportedKty(_) => (StatusCode::BAD_REQUEST, self.to_string()),
             KeyError::TenantNotFound(_) => (StatusCode::NOT_FOUND, self.to_string()),
             KeyError::KeyNotFound(_) => (StatusCode::NOT_FOUND, self.to_string()),
+            KeyError::SandboxKeyCapExceeded { .. } => {
+                (StatusCode::TOO_MANY_REQUESTS, self.to_string())
+            }
             KeyError::OpenBao(e) => {
                 tracing::error!(error = ?e, "openbao error");
                 (StatusCode::BAD_GATEWAY, "openbao error".into())
@@ -101,14 +111,34 @@ pub async fn create(
         return Err(KeyError::UnsupportedKty(req.kty));
     }
 
-    // tenant must exist
-    let exists: Option<(Uuid,)> =
-        sqlx::query_as("SELECT tenant_id FROM tenants WHERE tenant_id = $1")
+    // tenant must exist; also pick up is_sandbox so we can enforce the
+    // per-sandbox key cap (Phase C·P1) — real tenants bypass entirely.
+    let tenant_row: Option<(Uuid, bool)> =
+        sqlx::query_as("SELECT tenant_id, is_sandbox FROM tenants WHERE tenant_id = $1")
             .bind(req.tenant_id)
             .fetch_optional(&state.db)
             .await?;
-    if exists.is_none() {
-        return Err(KeyError::TenantNotFound(req.tenant_id));
+    let (_, is_sandbox) = tenant_row.ok_or(KeyError::TenantNotFound(req.tenant_id))?;
+
+    if is_sandbox {
+        let cap = state.config.sandbox_max_keys;
+        let (existing,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM keys WHERE tenant_id = $1")
+                .bind(req.tenant_id)
+                .fetch_one(&state.db)
+                .await?;
+        if existing >= cap {
+            tracing::info!(
+                tenant_id = %req.tenant_id,
+                existing,
+                cap,
+                "sandbox key-cap hit — returning 429"
+            );
+            return Err(KeyError::SandboxKeyCapExceeded {
+                tenant_id: req.tenant_id,
+                cap,
+            });
+        }
     }
 
     let key_id = Uuid::now_v7();

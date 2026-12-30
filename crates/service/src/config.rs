@@ -30,6 +30,13 @@ pub struct Config {
     /// URLs in the NGSI-LD envelope (Track N·N1). Defaults to the
     /// production API host.
     pub public_base_url: String,
+    /// Sandbox caps — enforced only on tenants with `is_sandbox=true`
+    /// (i.e. demo-site sandboxes). Real tenants bypass the checks
+    /// entirely. Phase C·P1: added so demo.raetia.swiss can safely go
+    /// public without turning into a free signing farm. The 429 response
+    /// points the caller at `/v1/demo/sandbox/reset` to recover.
+    pub sandbox_max_keys: i64,
+    pub sandbox_max_signs_per_key: i64,
 }
 
 fn var(key: &str) -> Option<String> {
@@ -62,6 +69,12 @@ impl Config {
                 .unwrap_or_else(|| "https://api.raetia.swiss".into())
                 .trim_end_matches('/')
                 .to_string(),
+            sandbox_max_keys: var("SANDBOX_MAX_KEYS")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(20),
+            sandbox_max_signs_per_key: var("SANDBOX_MAX_SIGNS_PER_KEY")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(200),
         })
     }
 }

@@ -68,3 +68,4 @@ x509-cert = { workspace = true }
 const-oid = { workspace = true }
 spki = { workspace = true }
 der = { workspace = true }
+utoipa = { workspace = true }

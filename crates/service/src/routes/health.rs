@@ -12,6 +12,21 @@ pub async fn root() -> Json<Value> {
     }))
 }
 
+/// Returns `{"status": "healthy", "db": true}` when the service can reach
+/// Postgres, `"degraded"` otherwise. The `/openbao-seal-watch` cron (see
+/// `.github/workflows/openbao-seal-watch.yml`) probes this and fans out
+/// to kChat on non-200 so an operator sees sealed vaults within the
+/// 5-minute cron window instead of 26 minutes (observed 2026-12-24).
+#[utoipa::path(
+    get,
+    path = "/health",
+    tag = "health",
+    responses(
+        (status = 200, description = "Service is healthy; Postgres reachable", body = serde_json::Value,
+            example = json!({"status": "healthy", "db": true})
+        )
+    )
+)]
 pub async fn health(State(state): State<AppState>) -> Json<Value> {
     let db_ok = sqlx::query_scalar::<_, i32>("SELECT 1")
         .fetch_one(&state.db)

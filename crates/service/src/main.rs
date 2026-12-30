@@ -13,6 +13,7 @@ mod auth;
 mod config;
 mod error;
 mod identity;
+mod openapi;
 mod openbao;
 mod pki;
 mod routes;
@@ -25,6 +26,8 @@ use std::time::Duration;
 use tower_http::{limit::RequestBodyLimitLayer, timeout::TimeoutLayer, trace::TraceLayer};
 use tracing::info;
 use tracing_subscriber::EnvFilter;
+
+use axum::routing::get;
 
 use crate::identity::gleif::GleifClient;
 use crate::identity::opencorporates::OpenCorporatesClient;
@@ -149,6 +152,18 @@ async fn main() -> anyhow::Result<()> {
     backfill_legal_names(&state).await;
     backfill_tenant_certs(&state).await;
 
+    // OpenAPI spec + hand-written Swagger UI page (Phase C·P1). Two
+    // public, unauthenticated routes:
+    //   - GET /openapi.json  — serialised OpenAPI 3.1 document
+    //   - GET /docs          — 15-line HTML that loads swagger-ui-dist
+    //                          from cdn.jsdelivr.net, pointed at
+    //                          /openapi.json. Chosen over
+    //                          utoipa-swagger-ui to avoid its
+    //                          bundled-zip dependency (7 CVEs).
+    let openapi_router = Router::new()
+        .route("/openapi.json", get(openapi::openapi_json))
+        .route("/docs", get(openapi::docs));
+
     let app = Router::new()
         .merge(routes::router(state.clone()))
         // Auth: require X-Raetia-Key on all mutating methods.
@@ -156,6 +171,9 @@ async fn main() -> anyhow::Result<()> {
             state.clone(),
             auth::require_write_key,
         ))
+        // Public, unauthenticated OpenAPI + /docs. Merged AFTER the
+        // auth layer so these routes do not inherit the middleware.
+        .merge(openapi_router)
         // Safety defaults: body size and per-request timeout.
         // `with_status_code` lets us return a standards-compliant 504 on
         // server-side timeout (rather than the default 408, which is for

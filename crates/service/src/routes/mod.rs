@@ -7,13 +7,20 @@
 
 #[cfg(feature = "demo")]
 mod demo;
-mod health;
+// `health` and `verify_signature` are pub because `crate::openapi::ApiDoc`
+// (Phase C·P1) references their handler functions and request/response
+// types in the `paths(...)` / `components(schemas(...))` attributes of
+// its #[derive(OpenApi)]. Nothing public inside those modules changes —
+// the handler + struct items were already pub; this only exposes the
+// module path so openapi.rs can name them. The other route modules stay
+// private until their handlers are OpenAPI-annotated.
+pub mod health;
 mod keys;
 mod ngsi_ld_context;
 mod sign;
 mod tenants;
 mod verify_cert_chain;
-mod verify_signature;
+pub mod verify_signature;
 mod well_known;
 
 use crate::AppState;

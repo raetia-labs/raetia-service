@@ -17,11 +17,12 @@ use axum::{extract::State, http::StatusCode, Json};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::AppState;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, ToSchema)]
 pub struct VerifyRequest {
     pub key_id: Uuid,
     /// The original payload that was signed, base64-encoded (pre-Track-N
@@ -32,12 +33,13 @@ pub struct VerifyRequest {
     /// it to the exact bytes `POST /v1/sign` signed when the caller used
     /// `payload_json` there (Track N·N1).
     #[serde(default)]
+    #[schema(value_type = Option<Object>)]
     pub payload_json: Option<serde_json::Value>,
     /// The signature returned by `POST /v1/sign`, base64-encoded.
     pub signature_b64: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, ToSchema)]
 pub struct TenantAuthority {
     pub tenant_id: Uuid,
     pub legal_name: String,
@@ -45,7 +47,7 @@ pub struct TenantAuthority {
     pub p_lei: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, ToSchema)]
 pub struct VerifyResponse {
     pub valid: bool,
     pub reason: Option<String>,
@@ -106,6 +108,31 @@ impl axum::response::IntoResponse for VerifyError {
     }
 }
 
+/// Re-verify an Ed25519 signature locally.
+///
+/// Pass the `key_id`, the payload (either as `payload_b64` for raw bytes
+/// or as `payload_json` for a JSON object that will be RFC 8785
+/// JCS-canonicalised server-side), and the base64 signature. Raetia
+/// looks up the stored public key and the tenant authority binding
+/// (GLEIF LEI + OpenCorporates P-LEI + legal name) and returns the
+/// verification result plus the tenant's identity.
+///
+/// No `X-Raetia-Key` is required — verification is deliberately open so
+/// third-party verifiers (auditors, counterparties, regulators) can call
+/// it directly or run the equivalent offline from the returned public
+/// key.
+#[utoipa::path(
+    post,
+    path = "/v1/verify-signature",
+    tag = "verify",
+    request_body = VerifyRequest,
+    responses(
+        (status = 200, description = "Verification completed; see `valid` on the response for the result", body = VerifyResponse),
+        (status = 400, description = "Payload or signature could not be parsed"),
+        (status = 404, description = "key_id is not known to this service"),
+        (status = 500, description = "Database error")
+    )
+)]
 pub async fn verify(
     State(state): State<AppState>,
     Json(req): Json<VerifyRequest>,
