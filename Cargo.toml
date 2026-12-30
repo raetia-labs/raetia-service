@@ -48,7 +48,7 @@ hex = "0.4"
 # x509-parser parses tenant certs and validates them against our
 # configured trust anchors. Phase B·E3 will add more anchors (GLEIF
 # vLEI root, EU LOTL, …) — permissive enough to handle any of them.
-x509-parser = "0.16"
+x509-parser = "0.18"
 
 # --- Phase B·E1a Stage 2: tenant CSR construction ---
 # We build the CertReqInfo (TBS) locally, sign it via OpenBao transit
