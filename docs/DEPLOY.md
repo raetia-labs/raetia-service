@@ -588,6 +588,72 @@ curl -i -s --max-time 10 \
 gh workflow run smoke-live.yml --repo raetia-labs/raetia-service
 ```
 
+### Rotate the broker smoke write key (three-way sync)
+
+Same structural pattern as `ci-smoke` above. The broker write key
+protects POSTs to `broker.raetia.swiss/ngsi-ld/v1/entities`, is
+injected server-side by Caddy on `/demo-api/broker/*`, and is also
+sent directly by `smoke.sh` step 14 from the CI runner. It lives in
+TWO copies that must rotate together:
+
+| Location | Form | Who writes it |
+|---|---|---|
+| VPS `/opt/raetia-deploy/.env` → `RAETIA_BROKER_WRITE_KEY` | Plaintext hex | SSH + sed |
+| GitHub secret `SMOKE_BROKER_WRITE_KEY` (raetia-service repo) | Plaintext hex (same string) | `gh secret set` |
+| 1Password → "Raetia broker write key" | Plaintext hex (same string) | Human, manually |
+
+If the two drift, `smoke-live.yml` step 14 returns 401 from Coraine
+(the authed POST path in `caddy/sites.d/broker.raetia.swiss.caddy`)
+and the whole smoke exits non-zero. Same silent-failure class as
+ci-smoke but the signal is slightly different because broker auth is
+a header matcher, not basic_auth.
+
+There is no bcrypt step here — the broker's write key is a plain
+shared secret, not a hashed one. Caddy compares it against
+`X-Raetia-Broker-Key` with a string `header` matcher.
+
+```bash
+# --- 1. Generate a new hex key ----------------------------------
+NEW_KEY=$(openssl rand -hex 32)
+
+# --- 2. Store plaintext in 1Password manually -------------------
+# Item: "Raetia broker write key"
+# Value: $NEW_KEY
+# URL: https://broker.raetia.swiss
+
+# --- 3. Update the GitHub secret --------------------------------
+gh secret set SMOKE_BROKER_WRITE_KEY \
+  --repo raetia-labs/raetia-service \
+  --body "$NEW_KEY"
+
+# --- 4. Update the VPS .env and restart Caddy -------------------
+ssh raetia@200.234.77.205 "
+  set -e
+  cd /opt/raetia-deploy
+  if grep -q '^RAETIA_BROKER_WRITE_KEY=' .env; then
+    sed -i 's#^RAETIA_BROKER_WRITE_KEY=.*#RAETIA_BROKER_WRITE_KEY=$NEW_KEY#' .env
+  else
+    echo 'RAETIA_BROKER_WRITE_KEY=$NEW_KEY' >> .env
+  fi
+  grep '^RAETIA_BROKER_WRITE_KEY=' .env
+  docker compose -f compose/docker-compose.yml --env-file .env up -d caddy
+"
+
+# --- 5. Verify from your laptop ---------------------------------
+# Send an authed probe POST through the public broker endpoint;
+# a 400 Bad Request (missing @context) means auth passed. A 401
+# means the key drifted — rotation didn't take.
+curl -i -s --max-time 10 \
+  -X POST \
+  -H "Content-Type: application/json" \
+  -H "X-Raetia-Broker-Key: $NEW_KEY" \
+  -d '{}' \
+  https://broker.raetia.swiss/ngsi-ld/v1/entities | head -5
+
+# --- 6. Re-trigger CI -------------------------------------------
+gh workflow run smoke-live.yml --repo raetia-labs/raetia-service
+```
+
 ### Alerting on a sealed OpenBao (kChat + GitHub email)
 
 `.github/workflows/openbao-seal-watch.yml` runs every 5 minutes and:
