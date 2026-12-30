@@ -2,46 +2,55 @@
 #
 # Demo smoke tier-A — HTTP-level checks of demo.raetia.swiss.
 #
-# Catches regressions that the api.raetia.swiss smoke misses entirely:
-#   * Caddy site-block breakage (basic_auth, CSP, security headers)
-#   * /demo-api reverse-proxy misconfig (header_up X-Raetia-Key dropped)
-#   * Let's Encrypt renewal failure on demo.raetia.swiss
-#   * Dead demo HTML (file mount wrong in the caddy container)
+# Phase C·P2 (2026-12-30): demo.raetia.swiss is PUBLIC. basic_auth has
+# been dropped. X-Demo-User now comes from the browser (a UUID the page
+# generates and persists in localStorage) and is forwarded by Caddy
+# server-side. Per-browser sandboxes are isolated by the service on
+# that value; abuse is bounded by the service-side caps shipped in
+# Phase C·P1 (SANDBOX_MAX_KEYS, SANDBOX_MAX_SIGNS_PER_KEY).
+#
+# This smoke checks:
+#   * The site is public (GET / returns 200 without any credentials).
+#   * CSP, HSTS, X-Robots-Tag are still intact.
+#   * /demo-api/* still reaches api.raetia.swiss with X-Raetia-Key
+#     injected server-side.
+#   * A visitor-supplied X-Demo-User round-trips through to the service.
 #
 # Required env:
-#   DEMO_URL                — https://demo.raetia.swiss
-#   DEMO_BASIC_AUTH_USER    — CI-dedicated basic auth user (NOT chandra)
-#   DEMO_BASIC_AUTH_PASS    — password for the above user
+#   DEMO_URL — https://demo.raetia.swiss
 #
-# Idempotent — the sandbox-provision step is already idempotent on the
-# service side (one sandbox per {user, scenario_lei}).
+# DEMO_BASIC_AUTH_USER / DEMO_BASIC_AUTH_PASS are no longer required;
+# the script tolerates them being set (CI inherits them) but does not
+# use them for authentication.
 
 set -euo pipefail
 
 : "${DEMO_URL:?DEMO_URL must be set}"
-: "${DEMO_BASIC_AUTH_USER:?DEMO_BASIC_AUTH_USER must be set}"
-: "${DEMO_BASIC_AUTH_PASS:?DEMO_BASIC_AUTH_PASS must be set}"
 
 ORIGIN="${DEMO_URL%/}"
-AUTH="$DEMO_BASIC_AUTH_USER:$DEMO_BASIC_AUTH_PASS"
+
+# CI-only sandbox id. Fresh per run so there's no cross-run state.
+DEMO_USER_ID="ci-smoke-$(date +%s)-$$"
 
 step() { printf '\n=== %s ===\n' "$1"; }
 
-# --- 1. basic-auth gate stays in place --------------------------------------
-step "1. GET / without credentials — expect 401"
+# --- 1. site is public — anonymous GET / returns 200 ----------------------
+step "1. GET / without credentials — expect 200 (public, Phase C·P2)"
 NOAUTH_STATUS=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$ORIGIN/")
-if [ "$NOAUTH_STATUS" != "401" ]; then
-  echo "ERROR: expected 401 without credentials, got $NOAUTH_STATUS"
-  echo "       (if this is 200, basic_auth is OFF — security regression)"
+if [ "$NOAUTH_STATUS" != "200" ]; then
+  echo "ERROR: expected 200 without credentials, got $NOAUTH_STATUS"
+  if [ "$NOAUTH_STATUS" = "401" ]; then
+    echo "       (401 means basic_auth is still on — the Phase C·P2 Caddy change didn't land)"
+  fi
   exit 1
 fi
-echo "✓ 401 without credentials"
+echo "✓ 200 without credentials — site is public"
 
-# --- 2. auth'd GET returns the demo page + hardened headers -----------------
-step "2. GET / with credentials — expect 200 + CSP + noindex + HSTS"
-HEADERS=$(curl -sfI --max-time 10 -u "$AUTH" "$ORIGIN/" || true)
+# --- 2. public GET returns the demo page + hardened headers ---------------
+step "2. GET / — expect 200 + CSP + noindex + HSTS"
+HEADERS=$(curl -sfI --max-time 10 "$ORIGIN/" || true)
 if [ -z "$HEADERS" ]; then
-  echo "ERROR: authenticated GET / failed entirely"
+  echo "ERROR: GET / failed entirely"
   exit 1
 fi
 
@@ -75,17 +84,18 @@ echo "✓ security headers intact"
 
 # --- 3. /demo-api proxies to api.raetia.swiss with X-Raetia-Key injected ---
 step "3. GET /demo-api/health — expect 200 proxied from api.raetia.swiss"
-HEALTH=$(curl -sf --max-time 10 -u "$AUTH" "$ORIGIN/demo-api/health")
+HEALTH=$(curl -sf --max-time 10 -H "X-Demo-User: $DEMO_USER_ID" "$ORIGIN/demo-api/health")
 echo "$HEALTH" | jq -e '(.status == "healthy" or .status == "ok" or .ok == true)' >/dev/null \
   || { echo "ERROR: /demo-api/health didn't return a healthy shape"; echo "$HEALTH"; exit 1; }
 echo "✓ /demo-api proxies correctly (and is injecting X-Raetia-Key — otherwise we'd get 401 from upstream)"
 
 # --- 4. Sandbox provision round-trip through the Caddy proxy ---------------
-# This is the end-to-end check: it needs Caddy to inject BOTH
-# X-Raetia-Key (service write key) AND X-Demo-User (basic auth principal)
-# correctly. If either is missing, the service rejects the request.
+# End-to-end check: Caddy must inject X-Raetia-Key (service write key)
+# and forward the browser's X-Demo-User (our $DEMO_USER_ID here). If
+# either is missing, the service rejects the request.
 step "4. POST /demo-api/v1/demo/sandbox/provision — expect a sandbox back"
-PROV=$(curl -sf --max-time 15 -u "$AUTH" \
+PROV=$(curl -sf --max-time 15 \
+  -H "X-Demo-User: $DEMO_USER_ID" \
   -X POST "$ORIGIN/demo-api/v1/demo/sandbox/provision" \
   -H "Content-Type: application/json" \
   -d '{"scenarios":[{"id":"demo-smoke","lei":"254900OPPU84GM83MG36"}]}')
@@ -96,15 +106,18 @@ SBX_USER=$(echo "$PROV" | jq -r '.user')
 SBX_TENANT=$(echo "$PROV" | jq -r '.sandboxes[0].tenant_id')
 echo "✓ sandbox provisioned for user=$SBX_USER tenant=$SBX_TENANT"
 
-# Verify X-Demo-User was actually forwarded (not spoofed, not dropped):
-# the returned .user should equal our basic-auth principal.
-if [ "$SBX_USER" != "$DEMO_BASIC_AUTH_USER" ]; then
-  echo "ERROR: Caddy's X-Demo-User injection is broken."
-  echo "       basic auth user = $DEMO_BASIC_AUTH_USER"
-  echo "       service saw     = $SBX_USER"
+# Verify X-Demo-User round-tripped through Caddy. The service lowercases,
+# trims, and length-limits the value, so we compare against the normalised
+# form.
+EXPECTED_USER=$(printf '%s' "$DEMO_USER_ID" | tr '[:upper:]' '[:lower:]' | cut -c1-64)
+if [ "$SBX_USER" != "$EXPECTED_USER" ]; then
+  echo "ERROR: Caddy forwarded X-Demo-User incorrectly."
+  echo "       sent       = $DEMO_USER_ID"
+  echo "       normalised = $EXPECTED_USER"
+  echo "       service    = $SBX_USER"
   exit 1
 fi
-echo "✓ X-Demo-User correctly injected from basic auth principal"
+echo "✓ X-Demo-User correctly forwarded through Caddy (normalised to '$SBX_USER')"
 
 
 # --- 5. demo-site basic shape check -----------------------------------------
@@ -128,7 +141,6 @@ echo "✓ X-Demo-User correctly injected from basic auth principal"
 step "5. demo-site responds healthy (basic shape — N·N2b content check gated by task #18)"
 CURL_STATUS=$(curl -s --max-time 10 \
   -H "Accept-Encoding: identity" \
-  -u "$AUTH" \
   -w "%{http_code}" -o /tmp/demo-smoke-page "$ORIGIN/")
 PAGE=$(cat /tmp/demo-smoke-page)
 echo "  fetch: http=$CURL_STATUS  bytes=${#PAGE}"
@@ -152,5 +164,17 @@ head -c 20 /tmp/demo-smoke-page | grep -qi doctype \
 grep -q 'Raetia' /tmp/demo-smoke-page \
   || { echo "ERROR: demo-site response doesn't mention Raetia anywhere"; exit 1; }
 echo "✓ demo-site responds healthy (${#PAGE} bytes, Raetia HTML)"
+
+# --- 6. Public-sandbox notice banner (Phase C·P2) -------------------------
+# The HTML must surface the sandbox caps to visitors so a 429 isn't a
+# surprise. Checks the banner marker + both cap numbers.
+step "6. public-sandbox notice banner present"
+grep -q 'sandbox-notice' /tmp/demo-smoke-page \
+  || { echo "ERROR: demo-site is missing the .sandbox-notice banner"; exit 1; }
+grep -q '20 keys' /tmp/demo-smoke-page \
+  || { echo "ERROR: sandbox-notice does not mention the 20-keys cap"; exit 1; }
+grep -q '200 signs' /tmp/demo-smoke-page \
+  || { echo "ERROR: sandbox-notice does not mention the 200-signs-per-key cap"; exit 1; }
+echo "✓ sandbox-notice banner is in the HTML and surfaces both caps"
 
 printf '\n✓ demo smoke tier-A passed\n'
