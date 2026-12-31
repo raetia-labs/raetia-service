@@ -14,29 +14,36 @@
 use axum::{extract::State, http::StatusCode, Json};
 use serde::{Deserialize, Serialize};
 use sqlx::types::Json as SqlxJson;
+use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::identity::gleif::{GleifError, GleifRecord};
 use crate::identity::opencorporates::{CompanyRef, OcError, OcRecord};
 use crate::AppState;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, ToSchema)]
 pub struct CreateTenantRequest {
     /// GLEIF LEI (20-char alphanumeric). Optional.
     pub lei: Option<String>,
-    /// OpenCorporates company reference. Optional.
+    /// OpenCorporates company reference. Optional. Full shape depends on the
+    /// identity module; see `GET /openapi.json` on a successor release.
+    #[schema(value_type = Option<Object>)]
     pub company_ref: Option<CompanyRef>,
     /// Display name override; defaults to the authoritative legal name.
     pub display: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, ToSchema)]
 pub struct CreateTenantResponse {
     pub tenant_id: Uuid,
     pub display: String,
     pub lei: Option<String>,
     pub p_lei: Option<String>,
+    /// Full GLEIF record for this LEI when the GLEIF path was taken.
+    #[schema(value_type = Option<Object>)]
     pub gleif: Option<GleifRecord>,
+    /// Full OpenCorporates record for this company when the OC path was taken.
+    #[schema(value_type = Option<Object>)]
     pub opencorporates: Option<OcRecord>,
 }
 
@@ -115,6 +122,19 @@ fn normalise_name(s: &str) -> String {
         .collect::<String>()
 }
 
+#[utoipa::path(
+    post,
+    path = "/v1/tenants",
+    tag = "tenants",
+    request_body = CreateTenantRequest,
+    responses(
+        (status = 201, description = "Tenant created and bound to at least one verified authority", body = CreateTenantResponse),
+        (status = 400, description = "Missing or malformed authority, or the two authorities disagreed on legal name"),
+        (status = 401, description = "Missing or invalid X-Raetia-Key"),
+        (status = 409, description = "A tenant for this authority already exists"),
+        (status = 502, description = "GLEIF or OpenCorporates lookup failed"),
+    )
+)]
 pub async fn create(
     State(state): State<AppState>,
     Json(req): Json<CreateTenantRequest>,
@@ -228,7 +248,7 @@ pub async fn create(
     ))
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, ToSchema)]
 pub struct TenantSummary {
     pub tenant_id: Uuid,
     pub display: String,
@@ -237,6 +257,14 @@ pub struct TenantSummary {
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
+#[utoipa::path(
+    get,
+    path = "/v1/tenants",
+    tag = "tenants",
+    responses(
+        (status = 200, description = "List of real (non-sandbox) tenants", body = Vec<TenantSummary>),
+    )
+)]
 pub async fn list(State(state): State<AppState>) -> Result<Json<Vec<TenantSummary>>, TenantError> {
     // Default listing excludes sandboxes (per-user demo scratch tenants).
     // A dedicated admin endpoint can surface those when we need them.

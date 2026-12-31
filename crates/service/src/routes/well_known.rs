@@ -30,6 +30,15 @@ use crate::AppState;
 
 const FP_HEADER: &str = "x-raetia-ca-fingerprint-sha256";
 
+#[utoipa::path(
+    get,
+    path = "/.well-known/raetia-ca-root.pem",
+    tag = "well-known",
+    responses(
+        (status = 200, description = "Raetia Root CA certificate, PEM-encoded. Response carries `X-Raetia-CA-Fingerprint-SHA256` (colon-separated upper hex) and an ETag matching the fingerprint for conditional GETs.", content_type = "application/x-pem-file"),
+        (status = 503, description = "This instance did not load a Raetia Root CA at startup — treat as a hard failure of the trust-establishment step"),
+    )
+)]
 pub async fn raetia_ca_root(State(state): State<AppState>) -> Response {
     render(state.ca.as_deref())
 }

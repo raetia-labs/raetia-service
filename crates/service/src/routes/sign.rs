@@ -18,12 +18,13 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::types::Json as SqlxJson;
+use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
 use crate::openbao::OpenBaoError;
 use crate::AppState;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, ToSchema)]
 pub struct SignRequest {
     pub key_id: Uuid,
 
@@ -35,6 +36,7 @@ pub struct SignRequest {
     /// RFC 8785 JCS before signing, so a counterparty can re-canonicalise
     /// the same object and verify without matching whitespace, key order,
     /// or number formatting.
+    #[schema(value_type = Option<Object>)]
     pub payload_json: Option<serde_json::Value>,
 
     // ---- output format ----------------------------------------------------
@@ -58,7 +60,7 @@ pub struct SignRequest {
 }
 
 /// Envelope the signed bytes come back wrapped in.
-#[derive(Debug, Default, Deserialize, Serialize, PartialEq, Eq, Clone, Copy)]
+#[derive(Debug, Default, Deserialize, Serialize, PartialEq, Eq, Clone, Copy, ToSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum SignFormat {
     /// Signature only — the current pre-Track-N shape.
@@ -69,7 +71,7 @@ pub enum SignFormat {
     NgsiLd,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, ToSchema)]
 pub struct SignResponse {
     pub signature_b64: String,
     pub key_id: Uuid,
@@ -78,10 +80,11 @@ pub struct SignResponse {
     /// Present only when the request used `format = "ngsi-ld"`. Carries the
     /// payload wrapped in an NGSI-LD entity with `raetiaSignature` attached.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
     pub signed_entity: Option<serde_json::Value>,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, ToSchema)]
 pub struct EventOut {
     pub seq: i64,
     pub tenant_id: Uuid,
@@ -94,6 +97,7 @@ pub struct EventOut {
     pub key_ref: Option<String>,
     pub policy: Option<String>,
     pub result: String,
+    #[schema(value_type = Object)]
     pub metadata: serde_json::Value,
     pub prev_hash_hex: String,
     pub hash_hex: String,
@@ -178,6 +182,20 @@ fn sha256(a: &[u8], b: &[u8]) -> [u8; 32] {
     h.finalize().into()
 }
 
+#[utoipa::path(
+    post,
+    path = "/v1/sign",
+    tag = "sign",
+    request_body = SignRequest,
+    responses(
+        (status = 201, description = "Signed. The payload was canonicalised (JCS for payload_json, bytes-as-is for payload_b64), signed with Ed25519 inside OpenBao, and the signing event was appended to the tenant's hash-chained event log.", body = SignResponse),
+        (status = 400, description = "Missing/ambiguous payload, bad base64, or NGSI-LD envelope requested without payload_json"),
+        (status = 401, description = "Missing or invalid X-Raetia-Key"),
+        (status = 404, description = "Key does not exist"),
+        (status = 429, description = "Sandbox key has reached the per-key sign cap (SANDBOX_MAX_SIGNS_PER_KEY)"),
+        (status = 502, description = "OpenBao error"),
+    )
+)]
 pub async fn create(
     State(state): State<AppState>,
     Json(req): Json<SignRequest>,
@@ -497,13 +515,24 @@ fn wrap_ngsi_ld(
     Value::Object(entity)
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, IntoParams)]
 pub struct EventsQuery {
     pub tenant_id: Uuid,
+    /// Starting sequence (exclusive). Defaults to 0 — returns from the beginning.
     pub from_seq: Option<i64>,
+    /// Page size. Defaults to 500, capped at 5000.
     pub limit: Option<i64>,
 }
 
+#[utoipa::path(
+    get,
+    path = "/v1/events",
+    tag = "events",
+    params(EventsQuery),
+    responses(
+        (status = 200, description = "Hash-chained event log in signing order. Each event carries actor, authority, action, key_ref, result, metadata, and prev_hash/hash hex pointers.", body = Vec<EventOut>),
+    )
+)]
 pub async fn list(
     State(state): State<AppState>,
     Query(q): Query<EventsQuery>,
@@ -528,7 +557,7 @@ pub async fn list(
     Ok(Json(rows.into_iter().map(EventOut::from).collect()))
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, ToSchema)]
 pub struct VerifyResponse {
     pub tenant_id: Uuid,
     pub total_events: i64,
@@ -540,11 +569,20 @@ pub struct VerifyResponse {
     pub reason: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, IntoParams)]
 pub struct VerifyQuery {
     pub tenant_id: Uuid,
 }
 
+#[utoipa::path(
+    get,
+    path = "/v1/verify",
+    tag = "verify",
+    params(VerifyQuery),
+    responses(
+        (status = 200, description = "Chain replay. `ok=true` with last_seq + last_hash_hex on a clean chain; `ok=false` with first_bad_seq + reason when any event fails hash-link validation.", body = VerifyResponse),
+    )
+)]
 pub async fn verify(
     State(state): State<AppState>,
     Query(q): Query<VerifyQuery>,

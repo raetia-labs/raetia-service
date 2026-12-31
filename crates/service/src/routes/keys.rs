@@ -11,6 +11,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use sqlx::types::Json as SqlxJson;
+use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
@@ -19,7 +20,7 @@ use crate::openbao::{key_name, KeyInfo, OpenBaoError};
 use crate::pki::{self, TenantCsrIdentity};
 use crate::AppState;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, ToSchema)]
 pub struct CreateKeyRequest {
     pub tenant_id: Uuid,
     /// Only "ed25519" is supported in Phase A.
@@ -37,7 +38,7 @@ fn default_purpose() -> String {
     "sign".into()
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, ToSchema)]
 pub struct KeyResponse {
     pub key_id: Uuid,
     pub tenant_id: Uuid,
@@ -103,6 +104,20 @@ impl axum::response::IntoResponse for KeyError {
     }
 }
 
+#[utoipa::path(
+    post,
+    path = "/v1/keys",
+    tag = "keys",
+    request_body = CreateKeyRequest,
+    responses(
+        (status = 201, description = "Ed25519 key generated inside OpenBao; the public half is returned", body = KeyResponse),
+        (status = 400, description = "Unsupported `kty` (only ed25519 in Phase A)"),
+        (status = 401, description = "Missing or invalid X-Raetia-Key"),
+        (status = 404, description = "Tenant does not exist"),
+        (status = 429, description = "Sandbox tenant has reached the per-sandbox key cap (SANDBOX_MAX_KEYS)"),
+        (status = 502, description = "OpenBao error"),
+    )
+)]
 pub async fn create(
     State(state): State<AppState>,
     Json(req): Json<CreateKeyRequest>,
@@ -307,12 +322,12 @@ async fn issue_cert_inner(
     Ok(cert)
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, IntoParams)]
 pub struct ListKeysQuery {
     pub tenant_id: Option<Uuid>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, ToSchema)]
 pub struct KeySummary {
     pub key_id: Uuid,
     pub tenant_id: Uuid,
@@ -333,6 +348,7 @@ pub struct KeySummary {
     /// client (the demo UI, a pilot's JS) render subject / issuer / LEI /
     /// validity / fingerprint without implementing X.509 itself.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
     pub cert_info: Option<crate::pki::CertInspection>,
 }
 
@@ -363,6 +379,15 @@ type KeyRow = (
     Option<String>,                        // cert_issuer_kind
 );
 
+#[utoipa::path(
+    get,
+    path = "/v1/keys",
+    tag = "keys",
+    params(ListKeysQuery),
+    responses(
+        (status = 200, description = "List of keys (optionally filtered to one tenant). Capped at 200 rows.", body = Vec<KeySummary>),
+    )
+)]
 pub async fn list(
     State(state): State<AppState>,
     Query(q): Query<ListKeysQuery>,
@@ -423,6 +448,16 @@ pub async fn list(
 /// GET /v1/verify. The canonical caller is `raetiactl key cert <id>`,
 /// which pulls the row to extract `cert_pem` for inspection or chain
 /// verification.
+#[utoipa::path(
+    get,
+    path = "/v1/keys/{key_id}",
+    tag = "keys",
+    params(("key_id" = Uuid, Path, description = "Key UUID")),
+    responses(
+        (status = 200, description = "Single key summary, including the tenant cert_pem and parsed cert_info when available", body = KeySummary),
+        (status = 404, description = "No key with this id"),
+    )
+)]
 pub async fn get_one(
     State(state): State<AppState>,
     Path(key_id): Path<Uuid>,

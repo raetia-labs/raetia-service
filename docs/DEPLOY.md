@@ -882,7 +882,7 @@ docker inspect $(docker compose -f compose/docker-compose.yml --env-file .env ps
 
 ---
 
-### API documentation (OpenAPI + Swagger UI) — Phase C·P1
+### API documentation (OpenAPI + Swagger UI) — complete as of 2026-12-31
 
 The service publishes its API shape via OpenAPI 3.1 at:
 
@@ -890,19 +890,51 @@ The service publishes its API shape via OpenAPI 3.1 at:
 - `https://api.raetia.swiss/docs` — Swagger UI, human-readable, click-to-try
 
 Both routes are public and sit outside the `X-Raetia-Key` auth layer.
-The marketing site `raetia.swiss` and any onboarding kit should link to
-`/docs`. Reviewers at FIWARE Smart Data Models or the Verifiable.Trade
-Foundation can read the spec without a Raetia account.
+The marketing site `raetia.swiss` and the new human-friendly walkthrough
+at `raetia.swiss/how-it-works.html` both link to `/docs`. Reviewers at
+FIWARE Smart Data Models or the Verifiable.Trade Foundation can read
+the spec without a Raetia account.
 
-The published document is a **scaffold** and does not yet cover every
-public route. Health and verify-signature are annotated first because
-those are the two routes a third-party verifier hits. The remaining
-public endpoints (tenants, keys, sign, events, verify, verify-cert-chain,
-well-known, ngsi-ld contexts) are being annotated incrementally in
-follow-up PRs; each follow-up adds a `#[utoipa::path(...)]` to the
-handler and `ToSchema` derives on its request/response structs. The
-demo endpoints under `/v1/demo/*` are feature-gated and deliberately
-excluded from the public document.
+All 12 operations across every public route are now annotated:
+
+| Tag | Operation | Auth |
+| --- | --- | --- |
+| health | `GET /health` | public |
+| tenants | `POST /v1/tenants` | X-Raetia-Key |
+| tenants | `GET  /v1/tenants` | public |
+| keys | `POST /v1/keys` | X-Raetia-Key |
+| keys | `GET  /v1/keys` | public |
+| keys | `GET  /v1/keys/{key_id}` | public |
+| sign | `POST /v1/sign` | X-Raetia-Key |
+| events | `GET  /v1/events` | public |
+| verify | `GET  /v1/verify` | public |
+| verify | `POST /v1/verify-signature` | public |
+| verify | `POST /v1/verify-cert-chain` | public |
+| well-known | `GET  /.well-known/raetia-ca-root.pem` | public |
+
+Not in the document, by design:
+
+- `/v1/demo/*` — feature-gated on `--features demo`; the production
+  binary does not compile them in, so the production spec does not
+  advertise them.
+- `/ngsi-ld/context/*` — static JSON-LD files served over HTTP, not an
+  API callers invoke in the usual CRUD sense.
+
+Pattern for adding new routes (so future-you doesn't break this):
+
+1. Add `#[utoipa::path(...)]` with the HTTP method, path, tag,
+   request/params, and plausible response codes to the handler.
+2. Add `#[derive(ToSchema)]` to each request/response struct; use
+   `#[derive(IntoParams)]` on query structs.
+3. For complex nested types that would cascade a dozen more derives,
+   escape with `#[schema(value_type = Object)]`; the runtime shape is
+   unchanged.
+4. Register the handler in `crates/service/src/openapi.rs::ApiDoc`
+   under `paths(...)` and any new schemas under `components.schemas(...)`.
+5. Expose the module as `pub mod` in `crates/service/src/routes/mod.rs`.
+6. Add the path+method check to `scripts/smoke.sh` step 15 — the CI
+   smoke asserts every annotated operation is present in the published
+   `/openapi.json`, so a regression surfaces loudly.
 
 ## 5. Where things live (quick reference)
 

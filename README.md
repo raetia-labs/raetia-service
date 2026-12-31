@@ -54,17 +54,33 @@ All four run in CI on every push to `main`; the demo smokes are also
 tagged `workflow_dispatch` so you can rerun them without an empty
 commit.
 
-## Endpoints (planned for Phase A PoC)
+## Endpoints
 
-| Method | Path            | Purpose                                      |
-|--------|-----------------|----------------------------------------------|
-| GET    | /healthz        | liveness                                     |
-| GET    | /readyz         | OpenBao + Postgres reachable                 |
-| POST   | /v1/tenants     | create tenant, bind to a P-LEI               |
-| POST   | /v1/keys        | generate Ed25519 key in OpenBao for tenant   |
-| POST   | /v1/sign        | sign payload, append hash-chained event      |
-| GET    | /v1/events      | export the tenant's event chain              |
-| GET    | /v1/verify      | re-walk the chain, report first mismatch     |
+Live, machine-readable OpenAPI 3.1 reference:
+
+- **Spec:** <https://api.raetia.swiss/openapi.json>
+- **Swagger UI:** <https://api.raetia.swiss/docs>
+- **Figurative walkthrough:** <https://raetia.swiss/how-it-works.html>
+
+Quick reference (all 12 operations are in the spec above):
+
+| Tag        | Method | Path                              | Auth          | Purpose |
+|------------|--------|-----------------------------------|---------------|---------|
+| health     | GET    | /health                           | public        | liveness |
+| tenants    | POST   | /v1/tenants                       | X-Raetia-Key  | create tenant, bind to a GLEIF LEI (+ optional OpenCorporates P-LEI) |
+| tenants    | GET    | /v1/tenants                       | public        | list real (non-sandbox) tenants |
+| keys       | POST   | /v1/keys                          | X-Raetia-Key  | generate Ed25519 key in OpenBao; return public half |
+| keys       | GET    | /v1/keys                          | public        | list keys (optional tenant filter) |
+| keys       | GET    | /v1/keys/{key_id}                 | public        | fetch one key + tenant cert, if any |
+| sign       | POST   | /v1/sign                          | X-Raetia-Key  | sign payload (JCS or raw), append hash-chained event |
+| events     | GET    | /v1/events                        | public        | export the tenant's event chain |
+| verify     | GET    | /v1/verify                        | public        | re-walk the chain, report first mismatch |
+| verify     | POST   | /v1/verify-signature              | public        | independent signature re-verify (anyone can call) |
+| verify     | POST   | /v1/verify-cert-chain             | public        | tenant X.509 cert → Raetia Root chain check |
+| well-known | GET    | /.well-known/raetia-ca-root.pem   | public        | Raetia Root CA in PEM form (trust anchor) |
+
+Feature-gated and not in the production spec: `/v1/demo/*` (compiled
+only with `--features demo`, used by the sandbox at demo.raetia.swiss).
 
 ## Identity binding
 
