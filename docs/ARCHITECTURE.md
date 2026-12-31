@@ -125,9 +125,14 @@ Two site blocks:
 
 - `api.raetia.swiss` — straight TLS-terminating reverse proxy to the
   service container on `:8080`. Encode + log, nothing fancy.
-- `demo.raetia.swiss` — password-gated demo:
-  - `basic_auth` with multiple users; each basic-auth principal maps
-    1:1 to a sandbox owner.
+- `demo.raetia.swiss` — public sandbox (Phase C·P2, Dec 2026):
+  - **No basic_auth.** The site is open to anyone with a browser.
+    Each visitor's browser generates a UUID on first load and stores
+    it in `localStorage`; the page forwards it in the `X-Demo-User`
+    request header. That UUID is the sandbox namespace. Service-side
+    caps (`SANDBOX_MAX_KEYS=20`, `SANDBOX_MAX_SIGNS_PER_KEY=200`)
+    bound abuse, and the page's amber banner surfaces those caps so
+    a 429 isn't a surprise.
   - **Strict security headers** set unconditionally: `Content-
     Security-Policy` (with `'unsafe-inline'` for script + style
     because the demo is a single authored HTML file; see the
@@ -136,10 +141,13 @@ Two site blocks:
     `Referrer-Policy: no-referrer`, `X-Content-Type-Options`.
   - `handle_path /demo-api/*` does the reverse proxy to
     `api.raetia.swiss` and **injects two headers upstream**:
-    `X-Raetia-Key` from the environment (`RAETIA_DEMO_WRITE_KEY`),
-    `X-Demo-User` from `{http.auth.user.id}`. The incoming
-    `X-Demo-User` from the client is explicitly stripped first so it
-    cannot be spoofed by a page-script attacker.
+    `X-Raetia-Key` from the environment (`RAETIA_WRITE_KEY` — the
+    same single write key the service holds; the demo does not have
+    a separate key), `X-Demo-User` from the request's
+    `X-Demo-User` header (the per-browser UUID). The service's
+    `routes/demo.rs` lowercases, trims, length-limits and restricts
+    the value to `[a-z0-9._-]{8,64}`, so a malformed header cannot
+    escape the sandbox namespace.
   - `handle` (default) serves the static files out of
     `/srv/demo-site` — mounted from the compose host.
 
@@ -372,35 +380,45 @@ byte of a non-bootstrap event's `actor` column, asserts `ok=false` and
 
 ### 4.6 Demo sandbox provisioning
 
+Phase C·P2 (Dec 2026): the demo site is now a public sandbox. Each
+browser generates a UUID on first visit and stores it in `localStorage`;
+that UUID is the sandbox tenancy for the rest of the browser's life.
+
 ```
 viewer's browser ─POST /demo-api/v1/demo/sandbox/provision─▶ Caddy
                                                             │
-                   [strip client X-Demo-User]              │
-                   [add X-Raetia-Key: $RAETIA_DEMO_WRITE_KEY]│
-                   [add X-Demo-User: {http.auth.user.id}]    │
+                   [add X-Raetia-Key: $RAETIA_WRITE_KEY]   │
+                   [forward X-Demo-User from the request]   │
                                                             ▼
                                             api.raetia.swiss ─▶ service
                                                                      │
                                                                      │  demo_user(headers) → owner slug
+                                                                     │  (lowercased, trimmed, [a-z0-9._-]{8,64})
                                                                      │
                                                                      │  for each scenario:
                                                                      │    find anchor tenant by LEI (must exist)
                                                                      │    find-or-create sandbox tenant (is_sandbox=true,
                                                                      │                                     sandbox_owner=owner)
+                                                                     │    enforce SANDBOX_MAX_KEYS cap
                                                                      │    find-or-create key under sandbox
                                                                      ▼
                                               200 { user, sandboxes: [{scenario_id, tenant_id, key_id, public_key_b64, …}] }
 ```
 
-Every sign/verify from the demo UI then uses the sandbox tenant +
-key, not the anchor.
+Every sign/verify from the demo UI then uses the sandbox tenant + key,
+not the anchor. Each `POST /v1/sign` under a sandbox key is counted
+against `SANDBOX_MAX_SIGNS_PER_KEY`; hitting the cap returns 429.
 
 ---
 
 ## 5. API flow by endpoint
 
-(Full OpenAPI generation is Phase B · O work. Below is the as-built
-shape for the endpoints we rely on today.)
+The full machine-readable reference is at `api.raetia.swiss/openapi.json`
+(OpenAPI 3.1) with a Swagger UI at `api.raetia.swiss/docs`. A human-
+friendly figurative walkthrough with per-step diagrams lives at
+`raetia.swiss/how-it-works.html`. Below is the as-built shape for the
+endpoints the service exposes; the OpenAPI document is the single source
+of truth for request/response schemas and error codes.
 
 ### Health
 
@@ -558,7 +576,7 @@ shape for the endpoints we rely on today.)
 ├── caddy/
 │   ├── Caddyfile                     # global; imports sites.d/*.caddy
 │   └── sites.d/
-│       └── demo.raetia.swiss.caddy   # basic_auth + demo-api proxy
+│       └── demo.raetia.swiss.caddy   # public sandbox + demo-api proxy (Phase C·P2)
 ├── compose/
 │   └── docker-compose.yml            # 4 services
 ├── data/                             # persistent host-mounted state
@@ -600,10 +618,8 @@ Four distinct categories of secret in the operator's password manager:
 | OpenBao root token | Yes (rarely) | Password manager only |
 | OpenBao service token | Yes (routinely, 72h self-renew) | Password manager + `/opt/raetia-deploy/.env` as `OPENBAO_TOKEN` |
 | Raetia Root CA private key | **No** — fingerprint is pinned by pilots | Password manager (backup) + `/opt/raetia-deploy/data/pki/raetia-ca-root.key.pem` on the host |
-| Service write key | Yes | `/opt/raetia-deploy/.env` as `RAETIA_WRITE_KEY`; smoke tests use the same value via GitHub secrets |
-| Demo write key | Yes (identical to service write key today) | `/opt/raetia-deploy/.env` as `RAETIA_DEMO_WRITE_KEY` |
+| Service write key | Yes | `/opt/raetia-deploy/.env` as `RAETIA_WRITE_KEY`; smoke tests use the same value via GitHub secrets. Caddy's `/demo-api/*` proxy also injects this same key under `X-Raetia-Key` — no separate demo key (dropped in the `fix/caddy-use-write-key-direct` PR). |
 | OpenCorporates API key | Yes (OC can rotate) | `/opt/raetia-deploy/.env` as `OPENCORPORATES_API_KEY` |
-| Demo basic-auth bcrypt hashes | Yes | Caddy's `basic_auth` block in `sites.d/demo.raetia.swiss.caddy` |
 
 Phase B · O work splits `.env` into `.env.public` (tracked in git) +
 `.env.secret` (per-host), so a new VPS is bring-up is a 5-minute

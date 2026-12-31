@@ -48,12 +48,13 @@ to the `SCENARIOS` array at the top of `tests/demo-ui.spec.ts`.
 ## 2. Prerequisites
 
 * Node 22+ (same as CI).
-* The demo-site basic-auth credentials. Use the `demo-viewer`
-  account from the Caddyfile. CI reads them from
-  `DEMO_BASIC_AUTH_USER` / `DEMO_BASIC_AUTH_PASS` secrets; you want
-  them in your shell too.
 * Connectivity to `demo.raetia.swiss` and `api.raetia.swiss`
   (regular public internet is fine).
+
+That's it. As of Phase C·P2 (Dec 2026) `demo.raetia.swiss` is a public
+sandbox — no credentials required. Each Playwright BrowserContext gets
+its own UUID in `localStorage` and therefore its own isolated tenant on
+the service side, so parallel tests cannot collide.
 
 ---
 
@@ -66,13 +67,7 @@ cd demo-ui-smoke
 npm install
 npx playwright install chromium
 
-# 2. Export basic auth creds (same user CI uses)
-export DEMO_BASIC_AUTH_USER=demo-viewer
-read -s DEMO_BASIC_AUTH_PASS && export DEMO_BASIC_AUTH_PASS
-echo "user=[$DEMO_BASIC_AUTH_USER] passlen=${#DEMO_BASIC_AUTH_PASS}"
-# passlen should be > 0; if it's 0 the password didn't get captured.
-
-# 3. Run the suite
+# 2. Run the suite
 npx playwright test
 ```
 
@@ -106,14 +101,6 @@ DEMO_URL=https://staging.raetia.swiss npx playwright test
 
 The config honours `DEMO_URL` and falls back to
 `https://demo.raetia.swiss`.
-
-### Clean up when done
-
-```sh
-unset DEMO_BASIC_AUTH_USER DEMO_BASIC_AUTH_PASS
-```
-
-so creds don't leak into other shells.
 
 ---
 
@@ -182,11 +169,11 @@ Add other engines only when a partner specifically asks.
 
 ### Runs against production
 
-A staging demo-site would need its own basic-auth creds and its own
-sandbox tenants in OpenBao — cost without clear benefit, because
-the whole point of the smoke is to catch what real viewers would
-see. We run on main only, after `demo-smoke`, so a broken PR never
-reaches here.
+A staging demo-site would need its own sandbox namespace in Postgres
+and its own transit keys in OpenBao — cost without clear benefit,
+because the whole point of the smoke is to catch what real viewers
+would see. We run on main only, after `demo-smoke`, so a broken PR
+never reaches here.
 
 ### Network-layer inspection of `/v1/sign`
 
@@ -198,9 +185,10 @@ front-end in isolation.
 ### Parallel execution across tests
 
 Each scenario gets its own `test()` so a single break doesn't mask
-the rest. All scenarios use their own sandbox tenant (provisioned
-per basic-auth principal per visit), so there's no shared state to
-race on.
+the rest. Playwright's per-test BrowserContext isolation gives each
+test its own `localStorage`, which produces a fresh per-browser UUID
+on first page load, which in turn maps to its own sandbox tenant on
+the service side — so there's no shared state to race on.
 
 ---
 
