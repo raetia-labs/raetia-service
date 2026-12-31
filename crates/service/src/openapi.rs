@@ -1,27 +1,35 @@
-//! OpenAPI 3.1 specification — Phase C·P1 scaffold.
+//! OpenAPI 3.1 specification.
 //!
 //! The spec is published at `GET /openapi.json` and the Swagger UI at
 //! `GET /docs`. See the wiring in `crates/service/src/main.rs`.
 //!
-//! This is a **scaffold**: only two handlers are annotated so far
-//! (health and verify-signature). The remaining public routes
-//! (tenants, keys, sign, events, verify, verify-cert-chain,
-//! well-known, ngsi-ld contexts) are annotated in follow-up PRs on
-//! this branch's successors. The annotations are additive — each
-//! handler gets its own `#[utoipa::path(...)]` and each struct gets a
-//! `ToSchema` derive — so the spec grows incrementally without any
-//! structural refactor.
+//! As of 2026-12-31 every public route is annotated:
 //!
-//! The demo endpoints (`/v1/demo/*`) are deliberately NOT part of the
-//! public spec. They are feature-gated on `--features demo` and exist
-//! only to support the demo site; a pilot/production binary will not
-//! compile them in. Keeping them out of the OpenAPI document matches
-//! that intent.
+//!   - `health::health`                      — liveness
+//!   - `tenants::create` + `tenants::list`   — tenant CRUD
+//!   - `keys::create` + `keys::list` + `keys::get_one` — key CRUD
+//!   - `sign::create`                        — sign + append to the chain
+//!   - `sign::list`                          — GET /v1/events
+//!   - `sign::verify`                        — GET /v1/verify (chain replay)
+//!   - `verify_signature::verify`            — independent signature re-verify
+//!   - `verify_cert_chain::verify`           — cert-chain re-verify against Raetia Root
+//!   - `well_known::raetia_ca_root`          — trust-anchor discovery
+//!
+//! Deliberately excluded:
+//!
+//!   - The demo endpoints (`/v1/demo/*`). They are feature-gated on
+//!     `--features demo` and exist only to support the demo site; a
+//!     pilot/production binary will not compile them in.
+//!   - The NGSI-LD `@context` documents (`/ngsi-ld/context/...`). They
+//!     are static JSON-LD files served over HTTP, not an API callers
+//!     invoke in the usual CRUD sense.
 
 use axum::response::{Html, Json};
 use utoipa::OpenApi;
 
-use crate::routes::{health, verify_signature};
+use crate::routes::{
+    health, keys, sign, tenants, verify_cert_chain, verify_signature, well_known,
+};
 
 #[derive(OpenApi)]
 #[openapi(
@@ -40,9 +48,14 @@ signed object, chained in a per-signer hash-chained event log. A consumer \
 re-verifies an event with the signer's public key and the canonicalisation \
 routine alone — no Raetia-side dependency in the trust path.
 
-Compatibility note: this document is a scaffold. Not every public route is \
-annotated yet; successive releases will fill it out. The `/v1/demo/*` routes \
-are feature-gated for the demo site and are deliberately omitted.",
+Write endpoints (`POST /v1/tenants`, `POST /v1/keys`, `POST /v1/sign`) require \
+an `X-Raetia-Key` header. Verify and read endpoints (`POST /v1/verify-signature`, \
+`POST /v1/verify-cert-chain`, `GET /v1/events`, `GET /v1/verify`, \
+`GET /.well-known/raetia-ca-root.pem`) are public, so a counterparty or \
+auditor can confirm what they received without holding a Raetia credential.\n\
+\n\
+The `/v1/demo/*` sandbox endpoints are feature-gated for the demo site and \
+are deliberately omitted from this document.",
         license(name = "Apache-2.0", url = "https://www.apache.org/licenses/LICENSE-2.0"),
         contact(
             name = "Chayus Holdings GmbH",
@@ -55,18 +68,46 @@ are feature-gated for the demo site and are deliberately omitted.",
     ),
     paths(
         health::health,
+        tenants::create,
+        tenants::list,
+        keys::create,
+        keys::list,
+        keys::get_one,
+        sign::create,
+        sign::list,
+        sign::verify,
         verify_signature::verify,
+        verify_cert_chain::verify,
+        well_known::raetia_ca_root,
     ),
     components(
         schemas(
+            tenants::CreateTenantRequest,
+            tenants::CreateTenantResponse,
+            tenants::TenantSummary,
+            keys::CreateKeyRequest,
+            keys::KeyResponse,
+            keys::KeySummary,
+            sign::SignRequest,
+            sign::SignFormat,
+            sign::SignResponse,
+            sign::EventOut,
+            sign::VerifyResponse,
             verify_signature::VerifyRequest,
             verify_signature::VerifyResponse,
             verify_signature::TenantAuthority,
+            verify_cert_chain::VerifyCertChainRequest,
+            verify_cert_chain::VerifyCertChainResponse,
         )
     ),
     tags(
-        (name = "health", description = "Service liveness + readiness"),
-        (name = "verify", description = "Independent signature re-verification")
+        (name = "health",     description = "Service liveness + readiness"),
+        (name = "tenants",    description = "Tenant lifecycle — bind to a verified legal entity (GLEIF LEI, OpenCorporates P-LEI)"),
+        (name = "keys",       description = "Ed25519 signing keys — custody inside OpenBao transit; optional X.509 cert from the Raetia Root CA"),
+        (name = "sign",       description = "Sign a payload and append the signing event to the tenant's hash-chained event log"),
+        (name = "events",     description = "Export the hash-chained event log in signing order"),
+        (name = "verify",     description = "Independent re-verification — signature (POST /v1/verify-signature), chain (GET /v1/verify), cert chain (POST /v1/verify-cert-chain). All public."),
+        (name = "well-known", description = "Trust-anchor discovery — the Raetia Root CA in PEM form"),
     )
 )]
 pub struct ApiDoc;

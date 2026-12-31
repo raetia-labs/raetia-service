@@ -13,19 +13,23 @@
 
 use axum::{extract::State, http::StatusCode, Json};
 use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
 
 use crate::pki::VerifyChainOutcome;
 use crate::AppState;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, ToSchema)]
 pub struct VerifyCertChainRequest {
     /// PEM-encoded leaf X.509 certificate to verify against the Raetia Root.
     pub cert_pem: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, ToSchema)]
 pub struct VerifyCertChainResponse {
+    /// Flattened VerifyChainOutcome. Fields vary — see the pki module and
+    /// the live swagger document on a successor release.
     #[serde(flatten)]
+    #[schema(value_type = Object)]
     pub outcome: VerifyChainOutcome,
 }
 
@@ -49,6 +53,17 @@ impl axum::response::IntoResponse for VerifyCertChainError {
     }
 }
 
+#[utoipa::path(
+    post,
+    path = "/v1/verify-cert-chain",
+    tag = "verify",
+    request_body = VerifyCertChainRequest,
+    responses(
+        (status = 200, description = "Chain-verification outcome against the Raetia Root CA", body = VerifyCertChainResponse),
+        (status = 400, description = "PEM could not be parsed as a valid X.509 cert"),
+        (status = 503, description = "This instance did not load a Raetia Root CA at startup"),
+    )
+)]
 pub async fn verify(
     State(state): State<AppState>,
     Json(req): Json<VerifyCertChainRequest>,

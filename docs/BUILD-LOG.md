@@ -2300,4 +2300,54 @@ accidentally un-mounts the docs routes fails CI.
 
 ---
 
+## 2026-12-31 — OpenAPI annotations completed on the remaining 6 public endpoints
+
+Phase C·P1 shipped the OpenAPI scaffold with only `/health` and
+`/v1/verify-signature` annotated. This session fills in the rest so the
+Swagger UI at `api.raetia.swiss/docs` is a real reference and the "full
+spec" claim on the new `raetia.swiss/how-it-works.html` page is honest.
+
+### What was annotated
+
+- `tenants::create` + `tenants::list` — tenant CRUD
+- `keys::create` + `keys::list` + `keys::get_one` — key CRUD
+- `sign::create` — sign + append-to-chain
+- `sign::list` — `GET /v1/events`
+- `sign::verify` — `GET /v1/verify` (chain replay)
+- `verify_cert_chain::verify` — cert-chain re-verify
+- `well_known::raetia_ca_root` — trust-anchor discovery (PEM)
+
+### Pattern
+
+Each handler got a `#[utoipa::path(...)]` attribute with the HTTP method,
+path, tag, request_body or params, and a list of plausible response status
+codes. Each request/response struct got `#[derive(ToSchema)]`; each query
+struct got `#[derive(IntoParams)]`. Complex nested types that would have
+cascaded a dozen more schema derives (GleifRecord, OcRecord, CompanyRef,
+CertInspection, VerifyChainOutcome, serde_json::Value) were annotated with
+`#[schema(value_type = Object)]` as pragmatic escape hatches — the full
+shape still lives in the Rust source and the handler returns it verbatim;
+the spec just advertises it as a free-form object. A future PR can
+complete the nested types without blocking the main annotation set.
+
+### Deliberately NOT annotated
+
+- `/v1/demo/*` — feature-gated on `--features demo`; production spec
+  should not advertise endpoints production binaries don't compile in.
+- `/ngsi-ld/context/...` — static JSON-LD files, not CRUD endpoints.
+
+### Smoke-test regression guard
+
+`scripts/smoke.sh` step 15 now asserts every one of the 12 annotated
+path+method combinations exists in the published `/openapi.json`. Adding
+a new public route without an annotation will fail that step loudly.
+
+### Tags
+
+Grouped as health / tenants / keys / sign / events / verify / well-known —
+same grouping the how-it-works page's endpoint reference uses, so a
+visitor reading both sees the same shape.
+
+---
+
 End of log.

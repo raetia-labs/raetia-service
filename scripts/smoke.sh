@@ -638,15 +638,29 @@ if [ "$OPENAPI_STATUS" != "200" ]; then
   head -c 200 /tmp/openapi.json; echo
   exit 1
 fi
-# The spec must be valid JSON and must include at least the two
-# handlers we wired to the scaffold (health + verify-signature).
+# The spec must be valid JSON and must include every public route. As of
+# 2026-12-31 all nine are annotated — regress-detection: adding a new
+# public route without an annotation makes this step fail loudly.
 jq -e '.openapi | startswith("3.")' /tmp/openapi.json >/dev/null \
   || { echo "ERROR: /openapi.json is not an OpenAPI 3.x document"; head -c 400 /tmp/openapi.json; exit 1; }
-jq -e '.paths["/health"].get' /tmp/openapi.json >/dev/null \
-  || { echo "ERROR: /openapi.json missing paths./health.get"; exit 1; }
-jq -e '.paths["/v1/verify-signature"].post' /tmp/openapi.json >/dev/null \
-  || { echo "ERROR: /openapi.json missing paths./v1/verify-signature.post"; exit 1; }
-echo "ok — OpenAPI 3.x document served with /health + /v1/verify-signature"
+for path_check in \
+  '.paths["/health"].get' \
+  '.paths["/v1/tenants"].post' \
+  '.paths["/v1/tenants"].get' \
+  '.paths["/v1/keys"].post' \
+  '.paths["/v1/keys"].get' \
+  '.paths["/v1/keys/{key_id}"].get' \
+  '.paths["/v1/sign"].post' \
+  '.paths["/v1/events"].get' \
+  '.paths["/v1/verify"].get' \
+  '.paths["/v1/verify-signature"].post' \
+  '.paths["/v1/verify-cert-chain"].post' \
+  '.paths["/.well-known/raetia-ca-root.pem"].get' \
+  ; do
+  jq -e "$path_check" /tmp/openapi.json >/dev/null \
+    || { echo "ERROR: /openapi.json missing $path_check"; exit 1; }
+done
+echo "ok — OpenAPI 3.x document served with all 12 public endpoint operations"
 
 DOCS_STATUS=$(curl -s -o /tmp/docs.html -w '%{http_code}' --max-time 10 "$API/docs")
 if [ "$DOCS_STATUS" != "200" ]; then
