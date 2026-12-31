@@ -67,7 +67,7 @@ Persistent state on host:
 ```
 /opt/raetia-deploy/
 ├── .env                             # secrets: POSTGRES_PASSWORD, OPENBAO_TOKEN,
-│                                    # RAETIA_WRITE_KEY, RAETIA_DEMO_WRITE_KEY, ACME_EMAIL
+│                                    # RAETIA_WRITE_KEY, RAETIA_BROKER_WRITE_KEY, ACME_EMAIL
 ├── compose/data/
 │   ├── postgres/                    # Postgres volume
 │   ├── caddy/                       # ACME account + Let's Encrypt certs
@@ -147,10 +147,12 @@ Edit `.env` and set:
 - `POSTGRES_PASSWORD` — `openssl rand -hex 24`.
 - `RAETIA_HOST=api.raetia.swiss`, `ACME_EMAIL=developer@chayus.com`.
 - `RAETIA_WRITE_KEY` — `openssl rand -hex 32`. This is the shared secret
-  mutating `/v1/*` endpoints require in the `X-Raetia-Key` header.
-- `RAETIA_DEMO_WRITE_KEY` — in Phase A this is set equal to
-  `RAETIA_WRITE_KEY`; in Phase B it will become a scoped demo-only
-  token (see `ARCHITECTURE.md §9`).
+  mutating `/v1/*` endpoints require in the `X-Raetia-Key` header. Caddy's
+  `/demo-api/*` proxy for `demo.raetia.swiss` also reads this same var
+  and injects it server-side — there is no separate demo write key.
+- `RAETIA_BROKER_WRITE_KEY` — `openssl rand -hex 32`. Shared secret for
+  POST/PATCH/DELETE against `broker.raetia.swiss` (Coraine NGSI-LD).
+  GET methods are public.
 - `OPENBAO_TOKEN` — leave blank for now; filled in after Step 5.
 - `DATABASE_URL` — rewrite the password portion to the new
   `POSTGRES_PASSWORD`.
@@ -514,11 +516,17 @@ $COMPOSE exec openbao bao token revoke -accessor <old-accessor>
 # new value
 openssl rand -hex 32
 
-# update /opt/raetia-deploy/.env (both RAETIA_WRITE_KEY and
-# RAETIA_DEMO_WRITE_KEY in Phase A)
+# update /opt/raetia-deploy/.env — ONE var: RAETIA_WRITE_KEY. Caddy's
+# /demo-api/* proxy reads the same variable and injects it for
+# demo.raetia.swiss, so there is no second key to keep in sync
+# (dropped in the fix/caddy-use-write-key-direct PR, Dec 2026).
 nano /opt/raetia-deploy/.env
 
-# force-recreate the containers that consume it
+# force-recreate the containers that consume it. BOTH must recreate
+# because docker compose up -d reuses an existing container's
+# resolved environment block (stale-env trap we hit in prod on
+# 2026-12-30 — the Caddy container held the pre-rotation value from
+# an earlier .env).
 docker compose -f compose/docker-compose.yml --env-file .env rm -sf service caddy
 docker compose -f compose/docker-compose.yml --env-file .env up -d service caddy
 ```
@@ -526,75 +534,15 @@ docker compose -f compose/docker-compose.yml --env-file .env up -d service caddy
 Clients (`raetiactl`, the bootstrap scripts) need the new value too —
 distribute it out-of-band.
 
-### Rotate the `ci-smoke` CI credential (three-way sync)
+### `demo.raetia.swiss` is a public sandbox — no CI credential to rotate
 
-The `ci-smoke` basic-auth user is used by the `smoke-live.yml` GitHub
-Action to hit `demo.raetia.swiss` from the runner. Unlike the human
-viewer accounts (`chandra`, `demo-viewer`), this credential lives in
-three places that **must all be rotated together**:
-
-| Location | Form | Who writes it |
-|---|---|---|
-| 1Password → "Raetia CI smoke" | Plaintext | Human, manually |
-| GitHub secret `DEMO_BASIC_AUTH_PASS` (raetia-service repo) | Plaintext | `gh secret set` |
-| VPS `/opt/raetia-deploy/.env` → `BCRYPT_CI_SMOKE` | Base64-encoded bcrypt hash of the plaintext | SSH + sed |
-
-If any one drifts, `smoke-live.yml` 401s at step 3 of `demo-smoke.sh`
-and the whole run exits 22. Silent drift class: can happen on any
-earlier rotation that forgets one of the three (this bit us during
-Phase B·O #14 — the leak-rotation covered OpenBao + write keys +
-Postgres + OpenCorporates but missed `BCRYPT_CI_SMOKE` because it
-had been added to `.env` out-of-band).
-
-Caddy 2.7+ requires the **base64-encoded** bcrypt hash in
-`basic_auth`, not the raw `$2a$14$…` string. The rotation generates
-both forms in one step so they can't drift from each other.
-
-```bash
-# --- 1. Generate a new password + its base64-bcrypt hash ---------
-NEW_PASS=$(openssl rand -base64 48 | tr -d '=+/' | head -c 32)
-RAW_HASH=$(python3 -c '
-import bcrypt, sys
-print(bcrypt.hashpw(sys.argv[1].encode(), bcrypt.gensalt(rounds=14)).decode())
-' "$NEW_PASS")
-B64_HASH=$(printf "%s" "$RAW_HASH" | base64 | tr -d "\n")
-
-# --- 2. Store plaintext in 1Password manually -------------------
-# Item: "Raetia CI smoke (ci-smoke user)"
-# Username: ci-smoke
-# Password: $NEW_PASS
-# URL: https://demo.raetia.swiss
-
-# --- 3. Update the GitHub secret --------------------------------
-gh secret set DEMO_BASIC_AUTH_PASS \
-  --repo raetia-labs/raetia-service \
-  --body "$NEW_PASS"
-
-# --- 4. Update the VPS .env and restart Caddy -------------------
-# Use a heredoc with vars pre-interpolated locally (double quotes
-# around the ssh arg so $B64_HASH expands LOCALLY), so the remote
-# shell sees the literal hash, not the variable name.
-ssh raetia@200.234.77.205 "
-  set -e
-  cd /opt/raetia-deploy
-  if grep -q '^BCRYPT_CI_SMOKE=' .env; then
-    sed -i 's#^BCRYPT_CI_SMOKE=.*#BCRYPT_CI_SMOKE=$B64_HASH#' .env
-  else
-    echo 'BCRYPT_CI_SMOKE=$B64_HASH' >> .env
-  fi
-  grep '^BCRYPT_CI_SMOKE=' .env
-  docker compose -f compose/docker-compose.yml --env-file .env up -d caddy
-"
-
-# --- 5. Verify end-to-end from your laptop ----------------------
-curl -i -s --max-time 10 \
-  -u "ci-smoke:$NEW_PASS" \
-  https://demo.raetia.swiss/demo-api/health
-# Expect HTTP/2 200 and body {"db":true,"status":"healthy"}
-
-# --- 6. Re-trigger CI -------------------------------------------
-gh workflow run smoke-live.yml --repo raetia-labs/raetia-service
-```
+As of Phase C·P2 (Dec 2026) `demo.raetia.swiss` is open to anyone with
+a browser; the earlier `basic_auth` block and its `ci-smoke` user are
+gone. The `smoke-live.yml` GitHub Action uses a per-run UUID in the
+`X-Demo-User` header instead of HTTP Basic auth, so there is no
+shared CI credential that can drift. If you're reading this after
+seeing a stale runbook somewhere that mentions `DEMO_BASIC_AUTH_*` or
+`BCRYPT_CI_SMOKE`, delete it — those env vars no longer exist.
 
 ### Rotate the broker smoke write key (three-way sync)
 
@@ -747,36 +695,15 @@ URL for one run, or stop the openbao container briefly on the VPS
 (`docker stop raetia-openbao-1` → wait one cron cycle → restart +
 unseal).
 
-### Add a demo viewer
+### "Add a demo viewer" — no longer needed
 
-Human viewers (not CI) live directly in the Caddyfile via a
-`BCRYPT_<USER>` env var — same base64-bcrypt pattern as `ci-smoke`
-(see the rotation runbook above for why base64 is required by
-Caddy 2.7+). Steps:
-
-```bash
-# from laptop — generate BOTH plaintext and base64-bcrypt in one go
-NEW_PASS=$(openssl rand -base64 48 | tr -d '=+/' | head -c 32)
-RAW_HASH=$(python3 -c '
-import bcrypt, sys
-print(bcrypt.hashpw(sys.argv[1].encode(), bcrypt.gensalt(rounds=14)).decode())
-' "$NEW_PASS")
-B64_HASH=$(printf "%s" "$RAW_HASH" | base64 | tr -d "\n")
-echo "Password: $NEW_PASS"
-echo "Hash:     $B64_HASH"
-
-# → store $NEW_PASS in the viewer's 1Password entry
-# → add BCRYPT_NEW_VIEWER=<hash> to /opt/raetia-deploy/.env
-# → add `new-viewer {$BCRYPT_NEW_VIEWER}` under basic_auth {} in
-#   raetia-deploy/caddy/sites.d/demo.raetia.swiss.caddy and PR it
-# → after both are in: docker compose up -d caddy on the VPS
-```
-
-Each basic-auth principal gets their own isolated sandbox tenants on
-first login (see `ARCHITECTURE.md §9`). Never commit a raw hash to
-the Caddyfile — keep hashes in `.env` only so `git pull` on the VPS
-doesn't collide with per-host state and the deploy workflow stays
-autonomous.
+`demo.raetia.swiss` is a public sandbox since Phase C·P2. There is no
+account list to maintain; anyone with the URL can use it. Share the
+URL (or `raetia.swiss/how-it-works.html` as a soft-entry for non-
+technical visitors). Each visitor's browser generates its own UUID
+on first load and gets an isolated sandbox tenant automatically. If a
+previous runbook described a `BCRYPT_<USER>` / basic_auth account
+flow, delete it.
 
 ### Update the demo site HTML
 

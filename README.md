@@ -47,7 +47,7 @@ Three layers, each with its own home:
 | ----------------------------- | ------------------------------------------------------------------------------------- | --------------------------------------------------------- |
 | Service unit + integration    | Rust crate tests (routes, NGSI-LD wrap, chain hashing, …)                             | `cargo test --workspace`                                  |
 | Service smoke (tier-A)        | Live `api.raetia.swiss` HTTP contract — sign → verify → tamper, NGSI-LD context routes | `bash scripts/smoke.sh` (needs the `SMOKE_*` env vars)    |
-| Demo smoke (tier-A)           | Live `demo.raetia.swiss` HTTP surface — Caddy site, `/demo-api` proxy                 | `bash scripts/demo-smoke.sh` (needs `DEMO_BASIC_AUTH_*`)  |
+| Demo smoke (tier-A)           | Live `demo.raetia.swiss` HTTP surface — Caddy site, `/demo-api` proxy                 | `bash scripts/demo-smoke.sh` (no auth — public sandbox since Phase C·P2)  |
 | Demo UI smoke (tier-B)        | Live `demo.raetia.swiss` JavaScript — NGSI-LD toggle, sign/verify/tamper in each scenario | `cd demo-ui-smoke && npx playwright test` — see [`demo-ui-smoke/README.md`](demo-ui-smoke/README.md) |
 
 All four run in CI on every push to `main`; the demo smokes are also
